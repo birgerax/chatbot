@@ -29,7 +29,8 @@ TIMEOUT = 30
 CHART_WIDTH = 650  # standardvärden; kan ändras med reglagen i sidopanelen
 CHART_PLOT_H = 300
 CHART_FONT = 12
-CHART_TITLE_X = 45  # rubrikens avstånd från vänsterkanten (ritytan börjar på 70 px)
+CHART_TITLE_X = 60  # rubrikens avstånd från vänsterkanten (ritytan börjar på 70 px)
+CHART_TITLE_GAP = 18  # avstånd i px mellan rubrikblockets nederkant och ritytan
 LEGEND_AUTO, LEGEND_BELOW, LEGEND_RIGHT = "Automatiskt", "Under diagrammet", "Till höger"
 LEGEND_MAX_BELOW = 3  # automatiskt läge: legend under diagrammet endast för så här få serier
 MONTHS = ["jan", "feb", "mar", "apr", "maj", "jun", "jul", "aug", "sep", "okt", "nov", "dec"]
@@ -310,7 +311,7 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
             # Rubrik + underrubrik som textruta: samma mekanism som källraden (x=0 = ritytans vänsterkant),
             # förskjuten i pixlar med xshift så att läget går att ställa in exakt.
             dict(xref="paper", yref="paper", x=0, xshift=ui("chart_title_x", CHART_TITLE_X) - left,
-                 y=1 + 24 / plot_h, xanchor="left", yanchor="bottom", align="left", showarrow=False,
+                 y=1 + ui("chart_title_gap", CHART_TITLE_GAP) / plot_h, xanchor="left", yanchor="bottom", align="left", showarrow=False,
                  font=dict(size=18),
                  text=f'{title}<br><span style="font-size:14px;color:#444">{subtitle}</span>'),
             dict(xref="paper", yref="paper", x=0, y=-source_y, xanchor="left",
@@ -915,6 +916,7 @@ with st.sidebar:
     st.slider("Diagramhöjd (px)", 250, 700, CHART_PLOT_H, 10, key="chart_height")
     st.slider("Textstorlek", 10, 20, CHART_FONT, 1, key="chart_font")
     st.slider("Rubrikens läge från vänster (px)", 0, 120, CHART_TITLE_X, 5, key="chart_title_x")
+    st.slider("Avstånd rubrik–diagram (px)", 0, 60, CHART_TITLE_GAP, 2, key="chart_title_gap")
     st.radio("Legend", [LEGEND_AUTO, LEGEND_BELOW, LEGEND_RIGHT], key="chart_legend")
 
 st.title("Statistik 📊")
