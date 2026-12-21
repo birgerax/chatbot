@@ -22,10 +22,11 @@ import streamlit as st
 import streamlit.components.v1 as components
 from bs4 import BeautifulSoup
 
-st.set_page_config(page_title="Statistik", page_icon="📊")  # centrerad sida, som i originalet
+st.set_page_config(page_title="Statistik", page_icon="📊", layout="wide")
 
 # ───────────────────────── Konstanter ─────────────────────────
 TIMEOUT = 30
+CHART_WIDTH = 900  # alla diagram har samma bredd; sidan är bred men diagrammen sträcks inte ut
 MONTHS = ["jan", "feb", "mar", "apr", "maj", "jun", "jul", "aug", "sep", "okt", "nov", "dec"]
 PALETTE = ["rgb(8,48,107)", "rgb(204,0,0)", "rgb(0,128,0)", "rgb(255,165,0)",
            "#004B84", "#E87502", "rgb(128,0,128)", "rgb(0,128,128)"]
@@ -212,7 +213,7 @@ def show_fig(fig, df, key):
     download_buttons(fig, df, key)
 
 
-def line_chart(wide, title, source, source_url, subtitle=None, colors=None, width=700,
+def line_chart(wide, title, source, source_url, subtitle=None, colors=None, width=CHART_WIDTH,
                y_title=None, y_range=None, y_suffix=None, dashed=("Total", "Totalt"), key=None):
     """EN funktion för alla linjediagram. `wide`: index = period, kolumner = serier."""
     wide = wide.dropna(how="all")
@@ -231,19 +232,26 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
             hovertemplate=f"Tidpunkt: %{{x}}<br>{col}: %{{y:,.1f}}<extra></extra>"))
 
     tickvals, ticktext = year_ticks(labels, periods)
+    # Plats under ritytan: x-axel, legend (en rad ≈ 4 serier) och källa
+    rows = math.ceil(len(wide.columns) / 4)
+    top, plot_h = 110, 380
+    bottom = 60 + 26 * rows + 40
+    legend_y = 45 / plot_h
+    source_y = (45 + 26 * rows + 12) / plot_h
     axis = dict(showline=True, linewidth=1, linecolor="black", mirror=True)
     fig.update_layout(
         title=dict(text=f'{title}<br><span style="font-size:14px;color:#444;'
                         f'font-weight:normal">{subtitle}</span>',
                    font=dict(size=18), x=0.0, xanchor="left"),
-        width=width, height=500, font=dict(size=14),
-        plot_bgcolor="white", margin=dict(t=110, b=70, r=80, l=60),
+        width=width, height=top + plot_h + bottom, font=dict(size=14),
+        plot_bgcolor="white", margin=dict(t=top, b=bottom, r=40, l=70),
         xaxis=dict(**axis, tickvals=tickvals, ticktext=ticktext, tickangle=0,
                    ticks="outside", ticklen=5, tickcolor="#646464"),
         yaxis=dict(**axis, gridcolor="lightgray", title=y_title, range=y_range,
                    ticksuffix=y_suffix),
-        legend=dict(x=1.02, y=1, font=dict(family="Monaco, monospace", size=12)),
-        annotations=[dict(xref="paper", yref="paper", x=0, y=-0.12, xanchor="left",
+        legend=dict(orientation="h", x=0, y=-legend_y, xanchor="left", yanchor="top",
+                    font=dict(size=13)),
+        annotations=[dict(xref="paper", yref="paper", x=0, y=-source_y, xanchor="left",
                           yanchor="top", showarrow=False, font=dict(size=12),
                           text=f'Källa: <a href="{source_url}">{source}</a>')])
     show_fig(fig, wide.rename_axis("Period").reset_index(), key)
@@ -318,7 +326,7 @@ def page_dates():
         rows += f"<tr><td>{html.escape(name)}</td><td>{cell}</td></tr>"
     table = f"""
     <style>
-      table {{ border-collapse: collapse; width: 100%; font: 15px sans-serif; }}
+      table {{ border-collapse: collapse; width: 100%; max-width: 900px; font: 15px sans-serif; }}
       th {{ background: #f0f2f6; text-align: left; }}
       th, td {{ padding: 9px 14px; border: 1px solid #ddd; }}
       tr:nth-child(even) {{ background: #f9f9f9; }}
@@ -369,7 +377,7 @@ def bestand_detalj(raw, src):
                            marker=dict(colors=[HUS_COLOR[h] for h, _ in cols], line=dict(color="white", width=2)),
                            hole=0.3))
     pie.update_layout(title=f"Andel lägenheter efter hustyp och upplåtelseform, år {last}",
-                      template="plotly_white", width=600, height=500)
+                      template="plotly_white", width=800, height=500)
     plot(pie, "bestand_pie")
 
 
@@ -393,14 +401,14 @@ def page_bestand():
               .rename(columns=hus)[list(hus.values())])
 
     line_chart(by_uppl, "Antal lägenheter efter upplåtelseform och år",
-               "SCB och egna beräkningar", src, subtitle="", width=600)
+               "SCB och egna beräkningar", src, subtitle="")
     line_chart(shares(by_uppl), "Andel lägenheter efter upplåtelseform och år",
-               "SCB och egna beräkningar", src, subtitle="", width=600, y_title="Procent")
+               "SCB och egna beräkningar", src, subtitle="", y_title="Procent")
     line_chart(by_hus, "Antal lägenheter efter hustyp och år",
-               "SCB och egna beräkningar", src, subtitle="", width=600)
+               "SCB och egna beräkningar", src, subtitle="")
     # OBS: andelarna för hustyp inkluderar 'ÖVRIGT' i nämnaren, som i originalet.
     line_chart(shares(by_hus), "Andel lägenheter efter hustyp och år",
-               "SCB och egna beräkningar", src, subtitle="", width=600, y_title="Procent")
+               "SCB och egna beräkningar", src, subtitle="", y_title="Procent")
     bestand_detalj(raw, src)
 
 
@@ -422,8 +430,7 @@ def boende_charts(wide, missing, what, src):
     by_type = pd.DataFrame({k: wide[v].sum(axis=1, min_count=len(v)) for k, v in groups.items()})
     for df, title, colors in ((detail, f"Andel {what} efter boendeform, riket", BOENDE_COLORS),
                               (by_type, f"Andel {what} efter hustyp, riket", HUSTYP_COLORS)):
-        line_chart(df, title, "SCB och egna beräkningar", src, subtitle="", colors=colors,
-                   width=600, y_title="Procent", y_range=auto_range(df))
+        line_chart(df, title, "SCB och egna beräkningar", src, subtitle="", colors=colors, y_title="Procent", y_range=auto_range(df))
 
 
 def page_boende():
@@ -463,11 +470,10 @@ def page_bki():
     # Originalet kapade 72 rader; här börjar visningen vid basperioden (kontrollera att det stämmer).
     idx = rebase(total, base).loc[base:]
     line_chart(idx, "Byggkostnadsindex för bostäder exkl. löneglidning och moms",
-               "SCB och egna beräkningar", src, subtitle="Index, januari 2021 = 100",
-               width=600, y_range=[97, idx.max().max() * 1.03])
+               "SCB och egna beräkningar", src, subtitle="Index, januari 2021 = 100", y_range=[97, idx.max().max() * 1.03])
     metrics(idx)
     line_chart(yoy(total).loc[base:], "Byggkostnadsindex för bostäder exkl. löneglidning och moms",
-               "SCB och egna beräkningar", src, subtitle="Årlig procentuell förändring", width=600)
+               "SCB och egna beräkningar", src, subtitle="Årlig procentuell förändring")
 
     # Ett val i stället för två nästan identiska kodblock. (Originalet hämtade
     # 'Transport' från FLERBO även i småhusdiagrammet – det felet försvinner här.)
@@ -477,9 +483,9 @@ def page_bki():
     comp = (raw[raw["Typ"] == code].pivot(index="Tid", columns="Kostnad", values="value")
             [list(parts)].rename(columns=parts))
     line_chart(rebase(comp, base).loc[base:], f"Byggkostnadsindex för {choice.lower()}",
-               "SCB och egna beräkningar", src, subtitle="Index, januari 2021 = 100", width=600)
+               "SCB och egna beräkningar", src, subtitle="Index, januari 2021 = 100")
     line_chart(yoy(comp).loc[base:], f"Byggkostnadsindex för {choice.lower()}",
-               "SCB och egna beräkningar", src, subtitle="Årlig procentuell förändring", width=600)
+               "SCB och egna beräkningar", src, subtitle="Årlig procentuell förändring")
 
     # ── Flerbostadshus efter byggnadsmaterial (BKIMAM, index 1968 = 100)
     st.subheader("Flerbostadshus efter byggnadsmaterial", divider=True)
@@ -493,9 +499,9 @@ def page_bki():
     # Originalet visade från rad 72 (iloc[72:]); behållet här – kontrollera att det är avsett.
     shown = mat.iloc[72:]
     line_chart(shown, "Byggkostnadsindex för flerbostadshus efter byggnadsmaterial", "SCB", msrc,
-               subtitle="Index, 1968 = 100", width=700, y_range=[97, auto_range(shown)[1]])
+               subtitle="Index, 1968 = 100", y_range=[97, auto_range(shown)[1]])
     line_chart(yoy(mat).iloc[72:], "Byggkostnadsindex för flerbostadshus efter byggnadsmaterial",
-               "SCB och egna beräkningar", msrc, subtitle="Årlig procentuell förändring", width=700)
+               "SCB och egna beräkningar", msrc, subtitle="Årlig procentuell förändring")
 
 
 # ───────────────────────── Sida: Ny- och ombyggnad ─────────────────────────
@@ -512,9 +518,9 @@ def bygge_fardiga_ar():
     w = (raw.pivot(index="Tid", columns="Hustyp", values="value")
          .rename(columns={"FLERBO": "Flerbostadshus", "SMÅHUS": "Småhus"}).tail(61))
     st.subheader("Per år", divider=True)
-    line_chart(w, "Färdigställda bostäder per år", "SCB", src, width=600)
+    line_chart(w, "Färdigställda bostäder per år", "SCB", src)
     line_chart(shares(w), "Andel färdigställda bostäder per år och hustyp", "SCB och egna beräkningar",
-               src, width=600, y_title="Procent")
+               src, y_title="Procent")
 
     src2 = SCB_DB + "BO__BO0101__BO0101A/LghReHtypUfAr/"
     raw = px_fetch(SCB_API + "BO/BO0101/BO0101A/LghReHtypUfAr",
@@ -522,7 +528,7 @@ def bygge_fardiga_ar():
     for code, name in (("FLERBO", "flerbostadshus"), ("SMÅHUS", "småhus")):
         u = (raw[raw["Hustyp"] == code].pivot(index="Tid", columns="Uppl", values="value")
              [list(UPPL)].rename(columns=UPPL).tail(61))
-        line_chart(u, f"Färdigställda {name} per år och upplåtelseform", "SCB", src2, width=600,
+        line_chart(u, f"Färdigställda {name} per år och upplåtelseform", "SCB", src2,
                    colors=PALETTE[:3])
 
 
@@ -534,7 +540,7 @@ def bygge_ombyggnad():
                        [px("Region", ["00"], "vs:RegionRiket99"), px("ContentsCode", [code])],
                        names=("Region", "Tid"))
         w = raw.set_index("Tid")[["value"]].rename(columns={"value": "Ombyggnad"}).sort_index()
-        line_chart(w, f"Nettoförändring: {what} ombyggnad av flerbostadshus", "SCB", src, width=500)
+        line_chart(w, f"Nettoförändring: {what} ombyggnad av flerbostadshus", "SCB", src)
 
 
 def page_bygge():
@@ -552,12 +558,12 @@ def page_bygge():
     wide = (raw.pivot(index="Tid", columns="Hustyp", values="value")
             .rename(columns={"FLERBO": "Flerbostadshus", "SMÅHUS": "Småhus"}))
 
-    line_chart(wide, f"{kind} bostäder per kvartal (ej uppräknat)", "SCB", src, width=600)
+    line_chart(wide, f"{kind} bostäder per kvartal (ej uppräknat)", "SCB", src)
     metrics(wide, decimals=0)
 
     rolling = wide.rolling(4).sum().dropna()
     rolling["Totalt"] = rolling[["Flerbostadshus", "Småhus"]].sum(axis=1)
-    line_chart(rolling, f"{kind} bostäder (rullande årstal)", "SCB och egna beräkningar", src, width=600)
+    line_chart(rolling, f"{kind} bostäder (rullande årstal)", "SCB och egna beräkningar", src)
 
     if kind == "Färdigställda":
         bygge_fardiga_ar()
@@ -643,8 +649,7 @@ def page_eurostat():
         except Exception as e:  # ett trasigt dataset ska inte stoppa resten av sidan
             st.warning(f"Kunde inte hämta {c['code']}: {e}")
             continue
-        line_chart(wide, c["title"], "Eurostat", c["url"], subtitle=c["subtitle"], colors=EU_COLORS,
-                   width=600, y_title=c.get("y_title"), y_suffix=c.get("y_suffix"))
+        line_chart(wide, c["title"], "Eurostat", c["url"], subtitle=c["subtitle"], colors=EU_COLORS, y_title=c.get("y_title"), y_suffix=c.get("y_suffix"))
 
 
 # ───────────────────────── Sida: KI (Konjunkturbarometern) ─────────────────────────
@@ -690,7 +695,7 @@ def ki_konfidens():
     raw = px_fetch(url, [px("Indikator", list(found))], names=("Indikator", "Tid"))
     w = ki_series(raw, "Indikator", found)
     line_chart(w, "Konfidensindikatorn", KI_SRC, KI_WEB + "indikatorer/Indikatorm.px/",
-               subtitle="Index medelvärde = 100", colors=KI_COLORS, width=700,
+               subtitle="Index medelvärde = 100", colors=KI_COLORS,
                y_range=auto_range(w, index=True))
     metrics(w, list(w.columns)[1:4], pct=False)  # delbranscherna (hus, anläggning, special)
 
@@ -705,8 +710,7 @@ def ki_byggandet():
     raw = ki_foretag(list(titles), "S")  # en hämtning för alla fem diagram
     for q, title in titles.items():
         w = ki_series(raw[raw["Fraga"] == q], "Grupp", five)
-        line_chart(w, title, KI_SRC, KI_WEB + "ftgmanad/Barboam.px/", colors=KI_COLORS,
-                   width=700, y_range=auto_range(w, index=True))
+        line_chart(w, title, KI_SRC, KI_WEB + "ftgmanad/Barboam.px/", colors=KI_COLORS, y_range=auto_range(w, index=True))
 
 
 def ki_hinder():
@@ -718,7 +722,7 @@ def ki_hinder():
     choice = st.selectbox("Bransch:", list(groups), format_func=groups.get)  # ersätter tre kodblock
     w = ki_series(raw[raw["Grupp"] == choice], "Fraga", hinder, start="2022M01")
     line_chart(w, f"Främsta hinder för {groups[choice]}", KI_SRC, KI_WEB + "ftgmanad/Barboam.px/",
-               colors=KI_COLORS_2, width=650, y_range=auto_range(w))
+               colors=KI_COLORS_2, y_range=auto_range(w))
 
 
 def ki_hushall():
@@ -735,7 +739,7 @@ def ki_hushall():
             if suffix == "":
                 w.columns = [q]  # en enda serie, som i originalet
             line_chart(w, title + suffix, KI_SRC, KI_WEB + "hushall/hushall.px/",
-                       subtitle=None, colors=KI_COLORS_2, width=650, y_range=auto_range(w))
+                       subtitle=None, colors=KI_COLORS_2, y_range=auto_range(w))
 
 
 def page_ki():
@@ -758,7 +762,7 @@ def page_invest():
     w = (raw.pivot(index="Tid", columns="Typ", values="value")[list(types)]
          .rename(columns=types).tail(61))
     line_chart(w, "Investeringar inom bygg och anläggning", "SCB",
-               SCB_DB + f"NR__NR0103__NR0103B/{table}/", width=700, y_range=auto_range(w),
+               SCB_DB + f"NR__NR0103__NR0103B/{table}/", y_range=auto_range(w),
                subtitle=f"Mnkr, säsongsrensade {basis.lower()}, "
                         f"senaste utfall: {pretty(w.index[-1])}")
     metrics(w, decimals=0)
@@ -790,7 +794,7 @@ def page_bp():
     idx.index.name = "År"
     line_chart(idx, "Index för produktionspris per lägenhetsarea, nybyggda flerbostadshus",
                "SCB och egna beräkningar", scb("BO__BO0201__BO0201A/PrisPerAreorFH02/"),
-               subtitle=f"Index, {idx.dropna().index[0]} = 100", width=700, key="bp_index")
+               subtitle=f"Index, {idx.dropna().index[0]} = 100", key="bp_index")
     st.write(idx.round(1))
 
     # ── Tabell 3.3
