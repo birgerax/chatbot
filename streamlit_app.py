@@ -26,9 +26,9 @@ st.set_page_config(page_title="Statistik", page_icon="📊", layout="wide")
 
 # ───────────────────────── Konstanter ─────────────────────────
 TIMEOUT = 30
-CHART_WIDTH = 900  # standardvärden; kan ändras med reglagen i sidopanelen
-CHART_PLOT_H = 380
-CHART_FONT = 14
+CHART_WIDTH = 650  # standardvärden; kan ändras med reglagen i sidopanelen
+CHART_PLOT_H = 300
+CHART_FONT = 12
 LEGEND_BELOW, LEGEND_RIGHT = "Under diagrammet", "Till höger"
 MONTHS = ["jan", "feb", "mar", "apr", "maj", "jun", "jul", "aug", "sep", "okt", "nov", "dec"]
 PALETTE = ["rgb(8,48,107)", "rgb(204,0,0)", "rgb(0,128,0)", "rgb(255,165,0)",
