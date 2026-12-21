@@ -1,0 +1,634 @@
+"""Bostadsstatistik – omstrukturerad version.
+
+Krav (requirements.txt): streamlit, pandas, plotly, requests, beautifulsoup4,
+eurostat, xlsxwriter.  Kan tas bort: numpy, pyxlsb, groq, matplotlib, prettytable.
+"""
+import base64
+import hashlib
+import html
+import json
+import math
+import re
+import uuid
+from datetime import datetime, timezone
+from io import BytesIO
+
+import eurostat
+import pandas as pd
+import plotly.graph_objects as go
+import requests
+import streamlit as st
+import streamlit.components.v1 as components
+from bs4 import BeautifulSoup
+
+st.set_page_config(page_title="Statistik", page_icon="📊", layout="wide")
+
+# ───────────────────────── Konstanter ─────────────────────────
+TIMEOUT = 30
+MONTHS = ["jan", "feb", "mar", "apr", "maj", "jun", "jul", "aug", "sep", "okt", "nov", "dec"]
+PALETTE = ["rgb(8,48,107)", "rgb(204,0,0)", "rgb(0,128,0)", "rgb(255,165,0)",
+           "#004B84", "#E87502", "rgb(128,0,128)", "rgb(0,128,128)"]
+EU_COLORS = ["#0051BA", "#FDB813", "rgb(250,80,80)", "rgb(200,75,10)", "rgb(20,200,220)"]
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+PLOT_CONFIG = {"displaylogo": False,
+               "toImageButtonOptions": {"format": "png", "filename": "figur", "scale": 2}}
+
+SCB_API = "https://api.scb.se/OV0104/v1/doris/sv/ssd/START/"
+SCB_DB = "https://www.statistikdatabasen.scb.se/pxweb/sv/ssd/START__"
+KI_API = "https://statistik.konj.se/PxWeb/api/v1/sv/KonjBar/"
+
+
+# ───────────────────────── Datahämtning ─────────────────────────
+def px(code, values=None, filter=None):
+    """Bygger en variabelselektion för PxWeb-API:er (SCB, KI).
+    px("Tid") = alla perioder, px("Hustyp", ["FLERBO"]) = utvalda värden."""
+    if filter:
+        sel = {"filter": filter, "values": list(values or [])}
+    elif values is None:
+        sel = {"filter": "all", "values": ["*"]}
+    else:
+        sel = {"filter": "item", "values": list(values)}
+    return {"code": code, "selection": sel}
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner="Hämtar data …")
+def px_fetch(url, selections, names=None):
+    """Hämtar en PxWeb-tabell som DataFrame i långt format.
+    Dimensionerna blir kolumner (byt namn med `names`), mätvärdet heter 'value'
+    om tabellen har ett enda innehållsmått. '..' blir NaN."""
+    body = {"query": selections, "response": {"format": "json"}}
+    r = requests.post(url, json=body, timeout=TIMEOUT)
+    r.raise_for_status()
+    js = json.loads(r.content.decode("utf-8-sig"))
+    cols = js["columns"]
+    dims = [c["code"] for c in cols if c["type"] != "c"]
+    contents = [c["code"] for c in cols if c["type"] == "c"]
+    if names:
+        dims = list(names)
+    rows = [list(e["key"]) + list(e["values"]) for e in js["data"]]
+    df = pd.DataFrame(rows, columns=dims + contents)
+    for c in contents:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    if len(contents) == 1:
+        df = df.rename(columns={contents[0]: "value"})
+    elif contents:
+        df["value"] = df[contents[0]]  # första måttet, som values[0] i originalet
+    return df
+
+
+@st.cache_data(ttl=24 * 3600, show_spinner="Hämtar data från Eurostat …")
+def eurostat_wide(code, filters, geos=("SE", "EU27_2020", "DK", "NO", "FI")):
+    """Eurostat-tabell → DataFrame med perioder som index och länder som kolumner."""
+    df = eurostat.get_data_df(code, filter_pars=filters)
+    geo_col = next(c for c in df.columns if str(c).startswith("geo"))
+    df = df.rename(columns={geo_col: "geo"})
+    df = df[df["geo"].isin(geos)]
+    periods = [c for c in df.columns if isinstance(c, str) and c[:4].isdigit()]
+    long = df.melt(id_vars="geo", value_vars=periods, var_name="period", value_name="value")
+    wide = long.pivot(index="period", columns="geo", values="value").sort_index()
+    wide = wide.rename(columns={"EU27_2020": "EU"})
+    order = [g for g in ("SE", "EU", "DK", "NO", "FI") if g in wide.columns]
+    return wide[order].dropna(how="all")
+
+
+# ───────────────────────── Beräkningar ─────────────────────────
+def rebase(wide, base_period):
+    """Index där basperioden = 100."""
+    return wide / wide.loc[base_period] * 100
+
+
+def shares(wide):
+    """Andel (%) av radsumman."""
+    return wide.div(wide.sum(axis=1), axis=0) * 100
+
+
+def yoy(wide, periods=12):
+    """Årlig procentuell förändring (12 för månadsdata, 4 för kvartal)."""
+    return wide.pct_change(periods=periods) * 100
+
+
+# ───────────────────────── Presentation ─────────────────────────
+def pretty(p):
+    """'2021M05' → 'maj-2021', '2021K1' / '2021-Q1' → 'Q1-2021'."""
+    p = str(p)
+    m = re.fullmatch(r"(\d{4})M(\d{2})", p)
+    if m:
+        return f"{MONTHS[int(m[2]) - 1]}-{m[1]}"
+    m = re.fullmatch(r"(\d{4})-?[KQ](\d)", p)
+    if m:
+        return f"Q{m[2]}-{m[1]}"
+    return p
+
+
+def year_ticks(labels, periods, max_ticks=8):
+    """Ett tick per år (första perioden), glesat till högst max_ticks."""
+    firsts = {}
+    for lab, p in zip(labels, periods):
+        firsts.setdefault(str(p)[:4], lab)
+    items = list(firsts.items())
+    items = items[:: max(1, math.ceil(len(items) / max_ticks))]
+    return [v for _, v in items], [k for k, _ in items]
+
+
+def sv(x, d=1):
+    """Svensk talformatering: 1 234,5"""
+    return f"{x:,.{d}f}".replace(",", "\u00a0").replace(".", ",")
+
+
+def to_excel(df):
+    out = BytesIO()
+    with pd.ExcelWriter(out, engine="xlsxwriter") as w:
+        df.to_excel(w, index=False, sheet_name="Data")
+    return out.getvalue()
+
+
+def download_buttons(fig, df, key):
+    c1, c2, _ = st.columns(3)
+    c1.download_button("📈 Hämta figur",
+                       fig.to_html(include_plotlyjs="cdn", config=PLOT_CONFIG).encode("utf-8"),
+                       file_name="figur.html", mime="text/html", key=f"dl_fig_{key}")
+    c2.download_button("📥 Hämta data", to_excel(df), file_name="data.xlsx",
+                       mime=XLSX_MIME, key=f"dl_xls_{key}")
+
+
+def line_chart(wide, title, source, source_url, subtitle=None, colors=None, width=700,
+               y_title=None, y_range=None, dashed=("Total", "Totalt"), key=None):
+    """EN funktion för alla linjediagram. `wide`: index = period, kolumner = serier."""
+    wide = wide.dropna(how="all")
+    periods = list(wide.index)
+    labels = [pretty(p) for p in periods]
+    colors = colors or PALETTE
+    subtitle = f"Senaste utfall: {labels[-1]}" if subtitle is None else subtitle
+    key = key or hashlib.md5(f"{title}|{subtitle}|{list(wide.columns)}".encode()).hexdigest()[:10]
+
+    fig = go.Figure()
+    for i, col in enumerate(wide.columns):
+        fig.add_trace(go.Scatter(
+            x=labels, y=wide[col], name=str(col), mode="lines",
+            line=dict(color=colors[i % len(colors)], width=2.6,
+                      dash="dash" if col in dashed else "solid"),
+            hovertemplate=f"Tidpunkt: %{{x}}<br>{col}: %{{y:,.1f}}<extra></extra>"))
+
+    tickvals, ticktext = year_ticks(labels, periods)
+    axis = dict(showline=True, linewidth=1, linecolor="black", mirror=True)
+    fig.update_layout(
+        title=dict(text=f'{title}<br><span style="font-size:14px;color:#444;'
+                        f'font-weight:normal">{subtitle}</span>',
+                   font=dict(size=18), x=0.0, xanchor="left"),
+        width=width, height=500, font=dict(size=14),
+        plot_bgcolor="white", margin=dict(t=110, b=70, r=80, l=60),
+        xaxis=dict(**axis, tickvals=tickvals, ticktext=ticktext, tickangle=0,
+                   ticks="outside", ticklen=5, tickcolor="#646464"),
+        yaxis=dict(**axis, gridcolor="lightgray", title=y_title, range=y_range),
+        legend=dict(x=1.02, y=1, font=dict(family="Monaco, monospace", size=12)),
+        annotations=[dict(xref="paper", yref="paper", x=0, y=-0.12, xanchor="left",
+                          yanchor="top", showarrow=False, font=dict(size=12),
+                          text=f'Källa: <a href="{source_url}">{source}</a>')])
+    st.plotly_chart(fig, config=PLOT_CONFIG, key=f"plot_{key}")
+    download_buttons(fig, wide.rename_axis("Period").reset_index(), key)
+    return fig
+
+
+def auto_range(wide, index=False):
+    """Y-axelns intervall som i originalet: index → [min-3, max+5 %], annars från 0 (eller lägre)."""
+    vals = wide.stack()
+    lo, hi = vals.min(), vals.max()
+    margin = (hi - lo) * 0.05
+    return [lo - 3, hi + margin] if index else [min(0, lo), hi + margin]
+
+
+def metrics(wide, cols=None, pct=True, decimals=1):
+    """Senaste värde och förändring mot föregående period."""
+    cols = cols or list(wide.columns)
+    st.subheader("Senaste utfall", divider=True)
+    for ui, col in zip(st.columns(max(len(cols), 1)), cols):
+        s = wide[col].dropna()
+        if len(s) < 2:
+            continue
+        last, prev = s.iloc[-1], s.iloc[-2]
+        delta = f"{sv((last / prev - 1) * 100)} %" if pct else sv(last - prev)
+        ui.metric(col, sv(last, decimals), delta)
+
+
+# ───────────────────────── Sida: Datum ─────────────────────────
+PUBLICATIONS = {
+    "Bygglov, nybyggnad och ombyggnad": "https://www.scb.se/hitta-statistik/statistik-efter-amne/boende-bebyggelse-och-mark/byggande-och-ombyggnad/bygglov-nybyggnad-och-ombyggnad/",
+    "Finansmarknadsstatistik": "https://www.scb.se/hitta-statistik/statistik-efter-amne/finansmarknad/finansmarknadsstatistik/finansmarknadsstatistik/",
+    "Byggkostnadsindex": "https://www.scb.se/hitta-statistik/statistik-efter-amne/priser-och-ekonomiska-tendenser/priser/byggkostnadsindex-bki/",
+    "Konkurser": "https://www.scb.se/hitta-statistik/statistik-efter-amne/naringsverksamhet-och-utrikeshandel/foretagens-demografi/konkurser-och-offentliga-ackord/",
+    "Nationalräkenskaper (bl.a. bostadsinvesteringar)": "https://www.scb.se/hitta-statistik/statistik-efter-amne/nationalrakenskaper/nationalrakenskaper/nationalrakenskaper-kvartals-och-arsberakningar/",
+    # "Prisindex i producent- och importled": "https://www.scb.se/.../prisindex-i-producent-och-importled-ppi/",
+}
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def next_publication(url):
+    """Nästa publiceringsdatum, eller None om sidan ändrats/inte kan hämtas."""
+    try:
+        r = requests.get(url, timeout=TIMEOUT)
+        r.raise_for_status()
+        el = BeautifulSoup(r.text, "html.parser").select_one(
+            "div.topIntro a.link-icon-calendar span")
+        m = re.search(r"\d{4}-\d{2}-\d{2}", el.get_text()) if el else None
+        return datetime.strptime(m.group(), "%Y-%m-%d").date() if m else None
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def ics_href(name, d):
+    day = d.strftime("%Y%m%d")
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//SCB Stats//SV", "BEGIN:VEVENT",
+             f"UID:{uuid.uuid5(uuid.NAMESPACE_URL, name + day)}@scb-stats",
+             f"DTSTAMP:{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}",
+             f"SUMMARY:{name}", f"DTSTART:{day}T080000", f"DTEND:{day}T090000",
+             f"DESCRIPTION:SCB publicerar ny statistik: {name}",
+             "END:VEVENT", "END:VCALENDAR"]
+    b64 = base64.b64encode(("\r\n".join(lines) + "\r\n").encode("utf-8")).decode()
+    return f"data:text/calendar;base64,{b64}"
+
+
+def page_dates():
+    found = {n: next_publication(u) for n, u in PUBLICATIONS.items()}
+    rows = ""
+    for name, d in sorted(found.items(), key=lambda kv: (kv[1] is None, kv[1])):
+        fname = re.sub(r"\W+", "_", name) + ".ics"
+        cell = (f'<a href="{ics_href(name, d)}" download="{fname}">{d:%Y-%m-%d}</a>'
+                if d else "Kunde inte hämtas")
+        rows += f"<tr><td>{html.escape(name)}</td><td>{cell}</td></tr>"
+    table = f"""
+    <style>
+      table {{ border-collapse: collapse; width: 100%; font: 15px sans-serif; }}
+      th {{ background: #f0f2f6; text-align: left; }}
+      th, td {{ padding: 9px 14px; border: 1px solid #ddd; }}
+      tr:nth-child(even) {{ background: #f9f9f9; }}
+      a {{ color: #0068c9; text-decoration: none; }}
+    </style>
+    <table><thead><tr><th>Kategori</th><th>Nästa publicering</th></tr></thead>
+    <tbody>{rows}</tbody></table>"""
+    st.subheader("Statistikuppdateringar sorterat efter datum 📆")
+    components.html(table, height=60 + len(found) * 45)
+    if any(d is None for d in found.values()):
+        st.warning("Minst ett datum kunde inte läsas – SCB kan ha ändrat sidan.")
+
+
+# ───────────────────────── Sida: Bostadsbestånd ─────────────────────────
+def page_bestand():
+    url = SCB_API + "BO/BO0104/BO0104D/BO0104T04"
+    src = SCB_DB + "BO__BO0104__BO0104D/BO0104T04/"
+    raw = px_fetch(url, [px("Region", ["00"], "vs:RegionRiket99"),
+                         px("Hustyp", ["SMÅHUS", "FLERBOST", "ÖVRHUS", "SPEC"]),
+                         px("Upplatelseform", ["1", "2", "3", "ÖVRIGT"])],
+                   names=("Region", "Hustyp", "Upplatelseform", "Tid"))
+
+    uppl = {"1": "Hyresrätt", "2": "Bostadsrätt", "3": "Äganderätt"}
+    hus = {"FLERBOST": "Flerbostadshus", "SMÅHUS": "Småhus",
+           "ÖVRHUS": "Övriga hus", "SPEC": "Specialbostäder"}
+
+    # pivot_table ersätter sum_yearly_values och alla values_* -listor
+    by_uppl = (raw[raw["Upplatelseform"].isin(uppl)]
+               .pivot_table(index="Tid", columns="Upplatelseform", values="value", aggfunc="sum")
+               .rename(columns=uppl)[list(uppl.values())])
+    by_hus = (raw.pivot_table(index="Tid", columns="Hustyp", values="value", aggfunc="sum")
+              .rename(columns=hus)[list(hus.values())])
+
+    line_chart(by_uppl, "Antal lägenheter efter upplåtelseform och år",
+               "SCB och egna beräkningar", src, subtitle="", width=600)
+    line_chart(shares(by_uppl), "Andel lägenheter efter upplåtelseform och år",
+               "SCB och egna beräkningar", src, subtitle="", width=600, y_title="Procent")
+    line_chart(by_hus, "Antal lägenheter efter hustyp och år",
+               "SCB och egna beräkningar", src, subtitle="", width=600)
+    # OBS: andelarna för hustyp inkluderar 'ÖVRIGT' i nämnaren, som i originalet.
+    line_chart(shares(by_hus), "Andel lägenheter efter hustyp och år",
+               "SCB och egna beräkningar", src, subtitle="", width=600, y_title="Procent")
+
+
+# ───────────────────────── Sida: Hushållens boende ─────────────────────────
+BOENDE = {"SMAG": "Småhus, äganderätt", "SMBO": "Småhus, bostadsrätt", "SMHY0": "Småhus, hyresrätt",
+          "FBBO": "Flerbostadshus, bostadsrätt", "FBHY0": "Flerbostadshus, hyresrätt",
+          "SPBO": "Specialbostad", "OB": "Övrigt boende"}
+BOENDE_COLORS = ["rgb(8,48,107)", "rgb(204,0,0)", "rgb(0,128,0)", "rgb(255,165,0)",
+                 "rgb(0,0,255)", "rgb(204,170,0)", "rgb(128,0,128)", "rgb(255,105,180)"]  # gult mörkare än originalet (läsbarhet)
+HUSTYP_COLORS = ["rgb(8,48,107)", "rgb(204,0,0)", "rgb(0,128,0)", "rgb(255,165,0)", "rgb(255,105,180)"]
+
+
+def boende_charts(wide, missing, what, src):
+    """wide: Tid × boendeform (andelar i %). Ett diagram per boendeform och ett per hustyp."""
+    detail = wide[[*BOENDE, missing]].rename(columns={**BOENDE, missing: "Uppgift saknas"})
+    groups = {"Småhus": ["SMAG", "SMBO", "SMHY0"], "Flerbostadshus": ["FBBO", "FBHY0"],
+              "Specialbostad": ["SPBO"], "Övrigt boende": ["OB"], "Uppgift saknas": [missing]}
+    # min_count: summan blir NaN om någon del saknas (originalet hoppade tyst över '..')
+    by_type = pd.DataFrame({k: wide[v].sum(axis=1, min_count=len(v)) for k, v in groups.items()})
+    for df, title, colors in ((detail, f"Andel {what} efter boendeform, riket", BOENDE_COLORS),
+                              (by_type, f"Andel {what} efter hustyp, riket", HUSTYP_COLORS)):
+        line_chart(df, title, "SCB och egna beräkningar", src, subtitle="", colors=colors,
+                   width=600, y_title="Procent", y_range=auto_range(df))
+
+
+def page_boende():
+    what = st.radio("Visa andel:", ["personer", "hushåll"], horizontal=True)
+    if what == "personer":
+        raw = px_fetch(SCB_API + "HE/HE0111/HE0111A/HushallT31",
+                       [px("Region", ["00"], "vs:RegionRiket99"),
+                        px("Boendeform", [*BOENDE, "ÖVRIGT", "TOT"]),
+                        px("Alder", ["total"]), px("Kon", ["4"])],
+                       names=("Region", "Boende", "Alder", "Kon", "Tid"))
+        counts = raw.pivot(index="Tid", columns="Boende", values="value")
+        # Antal personer → andel av totalen (TOT). NaN i stället för 0 när totalen saknas.
+        wide = counts.drop(columns="TOT").div(counts["TOT"].where(counts["TOT"] != 0), axis=0) * 100
+        boende_charts(wide, "ÖVRIGT", "personer", SCB_DB + "HE__HE0111__HE0111A/HushallT31/")
+    else:
+        raw = px_fetch(SCB_API + "HE/HE0111/HE0111A/HushallT22",
+                       [px("Region", ["00"], "vs:RegionRiket99"), px("Hushallstyp", ["SAMTLH"]),
+                        px("Boendeform", [*BOENDE, "OVR", "TOT"]), px("ContentsCode", ["HE0111EE"])],
+                       names=("Region", "Hushallstyp", "Boende", "Tid"))
+        # Tabellen anger redan andelar (%); används direkt, som i originalet.
+        wide = raw.pivot(index="Tid", columns="Boende", values="value").drop(columns="TOT")
+        boende_charts(wide, "OVR", "hushåll", SCB_DB + "HE__HE0111__HE0111A/HushallT22/")
+
+
+# ───────────────────────── Sida: BKI ─────────────────────────
+def page_bki():
+    url = SCB_API + "PR/PR0502/PR0502A/FPIBOM2015"
+    src = SCB_DB + "PR__PR0502__PR0502A/FPIBOM2015/"
+    base = "2021M01"
+    raw = px_fetch(url, [px("Kostnadsslag", ["TOTAL", "MATERIAL", "BYGGKOST", "TRANS"])],
+                   names=("Typ", "Kostnad", "Tid"))
+
+    types = {"FLERBO": "Flerbostadshus", "GRUPPSMÅ": "Gruppbyggda småhus"}
+    total = (raw[raw["Kostnad"] == "TOTAL"].pivot(index="Tid", columns="Typ", values="value")
+             [list(types)].rename(columns=types))
+
+    # Originalet kapade 72 rader; här börjar visningen vid basperioden (kontrollera att det stämmer).
+    idx = rebase(total, base).loc[base:]
+    line_chart(idx, "Byggkostnadsindex för bostäder exkl. löneglidning och moms",
+               "SCB och egna beräkningar", src, subtitle="Index, januari 2021 = 100",
+               width=600, y_range=[97, idx.max().max() * 1.03])
+    metrics(idx)
+    line_chart(yoy(total).loc[base:], "Byggkostnadsindex för bostäder exkl. löneglidning och moms",
+               "SCB och egna beräkningar", src, subtitle="Årlig procentuell förändring", width=600)
+
+    # Ett val i stället för två nästan identiska kodblock. (Originalet hämtade
+    # 'Transport' från FLERBO även i småhusdiagrammet – det felet försvinner här.)
+    choice = st.selectbox("Delkomponenter för:", list(types.values()))
+    code = next(k for k, v in types.items() if v == choice)
+    parts = {"TOTAL": "Total", "MATERIAL": "Material", "BYGGKOST": "Byggherrekostnad", "TRANS": "Transport"}
+    comp = (raw[raw["Typ"] == code].pivot(index="Tid", columns="Kostnad", values="value")
+            [list(parts)].rename(columns=parts))
+    line_chart(rebase(comp, base).loc[base:], f"Byggkostnadsindex för {choice.lower()}",
+               "SCB och egna beräkningar", src, subtitle="Index, januari 2021 = 100", width=600)
+
+
+# ───────────────────────── Sida: Ny- och ombyggnad ─────────────────────────
+def page_bygge():
+    url = SCB_API + "BO/BO0101/BO0101C/LagenhetNyKv16"
+    src = SCB_DB + "BO__BO0101__BO0101C/LagenhetNyKv16/"
+    kinds = {"Påbörjade": "BO0101A4", "Färdigställda": "BO0101A3"}
+    kind = st.selectbox("Välj ett alternativ:", list(kinds))
+    raw = px_fetch(url, [px("Region", ["00"], "vs:RegionRiket99"),
+                         px("Hustyp", ["FLERBO", "SMÅHUS"]),
+                         px("ContentsCode", [kinds[kind]])],
+                   names=("Region", "Hustyp", "Tid"))
+    wide = (raw.pivot(index="Tid", columns="Hustyp", values="value")
+            .rename(columns={"FLERBO": "Flerbostadshus", "SMÅHUS": "Småhus"}))
+
+    line_chart(wide, f"{kind} bostäder per kvartal (ej uppräknat)", "SCB", src, width=600)
+    metrics(wide, decimals=0)
+
+    rolling = wide.rolling(4).sum().dropna()
+    rolling["Totalt"] = rolling[["Flerbostadshus", "Småhus"]].sum(axis=1)
+    line_chart(rolling, f"{kind} bostäder (rullande årstal)", "SCB och egna beräkningar", src, width=600)
+
+
+# ───────────────────────── Sida: Eurostat ─────────────────────────
+# En rad per diagram i stället för ett kodblock per diagram. `start` ersätter
+# de tidigare positionsindexen [28:], [20:], [44:], som flyttar sig när nya
+# kvartal publiceras. Kontrollera att startperioderna motsvarar de gamla.
+EUROSTAT_CHARTS = [
+    dict(title="Kvm beviljade bygglov för bostäder (golvyta)", code="sts_cobp_q",
+         filters={"startPeriod": "2008-Q3", "indic_bt": "BPRM_SQM", "cpa2_1": "CPA_F41001",
+                  "s_adj": "NSA", "unit": "PCH_SM"},
+         start="2015-Q3", subtitle="Årlig procentuell förändring",
+         url="https://ec.europa.eu/eurostat/databrowser/view/STS_COBP_Q/default/table"),
+    dict(title="Bostadsprisindex, total", code="prc_hpi_q",
+         filters={"startPeriod": "2008-Q3", "purchase": "TOTAL", "unit": "I15_Q"},
+         start="2015-Q3", subtitle="Index 2015=100",
+         url="https://ec.europa.eu/eurostat/databrowser/view/PRC_HPI_Q/default/table"),
+    dict(title="Byggkostnadsindex, nya bostadshus", code="sts_copi_q",
+         filters={"startPeriod": "2011-Q1", "indic_bt": "COST", "unit": "I15"},
+         start="2016-Q1", subtitle="Index 2015=100",
+         url="https://ec.europa.eu/eurostat/databrowser/view/STS_COPI_Q/default/table"),
+    dict(title="Byggkostnadsindex, nya bostadshus", code="sts_copi_q",
+         filters={"startPeriod": "2011-Q1", "indic_bt": "COST", "unit": "I21"},
+         start="2022-Q1", subtitle="Index 2021=100",
+         url="https://ec.europa.eu/eurostat/databrowser/view/STS_COPI_Q/default/table"),
+    dict(title="Hushåll med boendeutgifter över 40% av disponibel inkomst", code="ilc_lvho07a",
+         filters={"age": "TOTAL", "sex": "T", "incgrp": "TOTAL", "rskpovth": "TOTAL"},
+         start="2010", subtitle="Hela befolkningen", y_title="Procent",
+         url="https://ec.europa.eu/eurostat/databrowser/view/ILC_LVHO07A/default/table?lang=en"),
+    dict(title="Hushåll med boendeutgifter över 40% av disponibel inkomst", code="ilc_lvho07a",
+         filters={"age": "TOTAL", "sex": "T", "incgrp": "TOTAL", "rskpovth": "B_60"},
+         start="2010", subtitle="I riskzonen för fattigdom", y_title="Procent",
+         url="https://ec.europa.eu/eurostat/databrowser/view/ILC_LVHO07A/default/table?lang=en"),
+]
+
+
+def page_eurostat():
+    for c in EUROSTAT_CHARTS:
+        try:
+            wide = eurostat_wide(c["code"], c["filters"]).loc[c["start"]:]
+        except Exception as e:  # ett trasigt dataset ska inte stoppa resten av sidan
+            st.warning(f"Kunde inte hämta {c['code']}: {e}")
+            continue
+        line_chart(wide, c["title"], "Eurostat", c["url"], subtitle=c["subtitle"],
+                   colors=EU_COLORS, width=600, y_title=c.get("y_title"))
+
+
+# ───────────────────────── Sida: KI (Konjunkturbarometern) ─────────────────────────
+KI_GROUPS = {"BBYG": "Byggindustri (SNI 41-43)", "BBOA": "Bygg & anläggning (SNI 41-42)",
+             "B41000": "Husbyggande (SNI 41)", "B42000": "Anläggningsverksamhet (SNI 42)",
+             "B43000": "Specialiserad byggverksamhet (SNI 43)", "BTOT": "Totala näringslivet"}
+KI_COLORS = ["#A2B1B3", "#D9CC00", "#2BB2F7", "#509D00", "#004B84", "#E87502"]
+KI_COLORS_2 = ["#0072B2", "#FFC20A", "#DC4405", "#009E73", "#9850D5", "#F79F1F"]
+KI_WEB = "https://statistik.konj.se/PxWeb/pxweb/sv/KonjBar/KonjBar__"
+KI_SRC = "Konjunkturinstitutet"
+
+
+def ki_series(df, col, mapping, start="2010M05", n=61):
+    """Pivotera, välj/byt namn på serier och behåll de senaste n perioderna (originalet: -61)."""
+    wide = df.pivot(index="Tid", columns=col, values="value")
+    wide = wide[[c for c in mapping if c in wide.columns]].rename(columns=mapping)
+    return wide.loc[start:].tail(n)
+
+
+def ki_foretag(fragor, serie):
+    """Företagsbarometern (månad). Dimensionsordningen följer originalets key[0..3]."""
+    return px_fetch(KI_API + "ftgmanad/Barboam.px",
+                    [px("Fråga", fragor), px("Serie", [serie])],
+                    names=("Grupp", "Fraga", "Serie", "Tid"))
+
+
+def ki_konfidens():
+    raw = px_fetch(KI_API + "indikatorer/Indikatorm.px",
+                   [px("Indikator", list(KI_GROUPS))], names=("Indikator", "Tid"))
+    w = ki_series(raw, "Indikator", KI_GROUPS)
+    line_chart(w, "Konfidensindikatorn", KI_SRC, KI_WEB + "indikatorer/Indikatorm.px/",
+               subtitle="Index medelvärde = 100", colors=KI_COLORS, width=700,
+               y_range=auto_range(w, index=True))
+    metrics(w, ["Bygg & anläggning (SNI 41-42)", "Husbyggande (SNI 41)",
+                "Anläggningsverksamhet (SNI 42)"], pct=False)
+
+
+def ki_byggandet():
+    titles = {"101": "Byggandet, utfall (säsongsrensat)",
+              "201": "Byggandet, förväntningar (säsongsrensat)",
+              "104": "Orderstock, nulägesomdöme (säsongsrensat)",
+              "204": "Anställningsplaner (säsongsrensat)",
+              "102": "Anbudspriser, utfall (säsongsrensat)"}
+    five = {k: v for k, v in KI_GROUPS.items() if k != "BTOT"}
+    raw = ki_foretag(list(titles), "S")  # en hämtning för alla fem diagram
+    for q, title in titles.items():
+        w = ki_series(raw[raw["Fraga"] == q], "Grupp", five)
+        line_chart(w, title, KI_SRC, KI_WEB + "ftgmanad/Barboam.px/", colors=KI_COLORS,
+                   width=700, y_range=auto_range(w, index=True))
+
+
+def ki_hinder():
+    hinder = {"1082": "Efterfrågan", "1083": "Material och/eller utrustning",
+              "1084": "Arbetskraft", "1086": "Finansiella restriktioner", "1087": "Annat"}
+    groups = {"BBYG": "byggande (hela byggindustrin)", "B41000": "husbyggande (SNI 41)",
+              "B42000": "anläggningsverksamhet (SNI 42)"}
+    raw = ki_foretag(list(hinder), "O")
+    choice = st.selectbox("Bransch:", list(groups), format_func=groups.get)  # ersätter tre kodblock
+    w = ki_series(raw[raw["Grupp"] == choice], "Fraga", hinder, start="2022M01")
+    line_chart(w, f"Främsta hinder för {groups[choice]}", KI_SRC, KI_WEB + "ftgmanad/Barboam.px/",
+               colors=KI_COLORS_2, width=650, y_range=auto_range(w))
+
+
+def ki_hushall():
+    titles = {"Q010": "Hushållets ekonomi nu jämfört med 12 månader sedan",
+              "Q020": "Hushållets ekonomi om 12 månader"}
+    groups = {"100": "Alla hushåll", "701": "Hyresrätt", "702": "Bostadsrätt", "703": "Småhus"}
+    raw = px_fetch(KI_API + "hushall/hushall.px",
+                   [px("Fråga", list(titles)), px("Serie", ["S"]), px("Grupp", list(groups))],
+                   names=("Fraga", "Serie", "Grupp", "Tid"))
+    for q, title in titles.items():
+        d = raw[raw["Fraga"] == q]
+        for codes, suffix in ((["100"], ""), (["701", "702", "703"], " (bostadstyp)")):
+            w = ki_series(d, "Grupp", {c: groups[c] for c in codes}, start="0")
+            if suffix == "":
+                w.columns = [q]  # en enda serie, som i originalet
+            line_chart(w, title + suffix, KI_SRC, KI_WEB + "hushall/hushall.px/",
+                       subtitle=None, colors=KI_COLORS_2, width=650, y_range=auto_range(w))
+
+
+def page_ki():
+    sections = {"Konfidensindikatorn": ki_konfidens, "Byggandet": ki_byggandet,
+                "Främsta hinder": ki_hinder, "Hushållens ekonomi": ki_hushall}
+    choice = st.radio("Visa:", list(sections), horizontal=True)  # renderar bara det som visas
+    sections[choice]()
+
+
+# ───────────────────────── Sida: Investeringar ─────────────────────────
+def page_invest():
+    types = {"111": "Bostadsinvesteringar", "112": "Övriga byggnader och anläggningar"}
+    basis = st.radio("Prisbas:", ["Fasta priser", "Löpande priser"], horizontal=True)
+    if basis == "Fasta priser":
+        table, sel = "NR0103ENS2010T17Kv", [px("Typ", list(types)), px("ContentsCode", ["0000000H"]), px("Tid")]
+    else:
+        table, sel = "NR0103ENS2010T18Kv", [px("Typ", list(types)), px("Tid")]
+    raw = px_fetch(SCB_API + "NR/NR0103/NR0103B/" + table, sel, names=("Typ", "Tid"))
+    # px("Tid") hämtar alla kvartal, så den fasta listan "1993K1 … 2026K1" behövs inte längre.
+    w = (raw.pivot(index="Tid", columns="Typ", values="value")[list(types)]
+         .rename(columns=types).tail(61))
+    line_chart(w, "Investeringar inom bygg och anläggning", "SCB",
+               SCB_DB + f"NR__NR0103__NR0103B/{table}/", width=700, y_range=auto_range(w),
+               subtitle=f"Mnkr, säsongsrensade {basis.split()[0].lower()[:-1] + 'a'} priser, "
+                        f"senaste utfall: {pretty(w.index[-1])}")
+    metrics(w, decimals=0)
+
+
+# ───────────────────────── Sida: BP ─────────────────────────
+def to_year(q):
+    """Kvartalsserie → årssumma + antal kvartal per år."""
+    y = q.index.str[:4]
+    return q.groupby(y).sum(min_count=1), q.groupby(y).size()
+
+
+def page_bp():
+    st.header("BP-underlag")
+    scb = lambda t: SCB_DB + t
+
+    # ── Produktionspris per lägenhetsarea mot KPI, index (första gemensamma året = 100)
+    codes = {"000003I4": "Markpris/lägenhetsarea, kr", "000003I2": "Byggnadspris/lägenhetsarea, kr",
+             "000003I6": "Totalt produktionspris/lägenhetsarea, kr"}
+    p = px_fetch(SCB_API + "BO/BO0201/BO0201A/PrisPerAreorFH02",
+                 [px("Region", ["00"]), px("BruttoNetto", ["2"]),
+                  px("ContentsCode", list(codes)), px("Tid")],
+                 names=("Region", "BruttoNetto", "Tid"))
+    prices = p.set_index("Tid")[list(codes)].rename(columns=codes).sort_index().loc["2000":]
+    kpi = (px_fetch(SCB_API + "PR/PR0101/PR0101L/KPIFastAmed", [px("Tid")], names=("Tid",))
+           .set_index("Tid")["value"].rename("KPI").sort_index().loc["2000":])
+    both = prices.join(kpi, how="left")
+    idx = both / both.dropna().iloc[0] * 100  # gemensam basperiod för alla serier
+    idx.index.name = "År"
+    line_chart(idx, "Index för produktionspris per lägenhetsarea, nybyggda flerbostadshus",
+               "SCB och egna beräkningar", scb("BO__BO0201__BO0201A/PrisPerAreorFH02/"),
+               subtitle=f"Index, {idx.dropna().index[0]} = 100", width=700, key="bp_index")
+    st.write(idx.round(1))
+
+    # ── Tabell 3.3
+    st.subheader("Tabell 3.3 Påbörjade bostäder och befolkningsökning")
+    started = px_fetch(SCB_API + "BO/BO0101/BO0101C/LagenhetNyKv16",
+                       [px("Region", ["00"], "vs:RegionRiket99"), px("Hustyp", ["FLERBO", "SMÅHUS"]),
+                        px("ContentsCode", ["BO0101A4"]), px("Tid")], names=("Region", "Hustyp", "Tid"))
+    q = (started.pivot(index="Tid", columns="Hustyp", values="value")
+         .rename(columns={"FLERBO": "Flerbostadshus", "SMÅHUS": "Småhus"}).loc["2000K1":])
+    reb = px_fetch(SCB_API + "BO/BO0101/BO0101B/LagenhetOmbNKv",
+                   [px("Region", ["00"], "vs:RegionRiket99"), px("ContentsCode", ["000001O2"])],
+                   names=("Region", "Tid"))
+    qo = reb.set_index("Tid")[["value"]].rename(columns={"value": "Ombyggnad"}).sort_index()
+    pop = (px_fetch(SCB_API + "BE/BE0101/BE0101G/BefUtvKon1749",
+                    [px("Kon", ["1+2"]), px("ContentsCode", ["000000LV"])], names=("Kon", "Tid"))
+           .set_index("Tid")["value"].sort_index())
+
+    new, n_new = to_year(q)
+    reb_y, n_reb = to_year(qo)
+    t = new[["Flerbostadshus", "Småhus"]].round(-2)           # avrunda delposterna först → tabellen summerar
+    t["Total nybyggnad"] = t.sum(axis=1, min_count=2)
+    t["Ombyggnad"] = reb_y["Ombyggnad"].round(-2)
+    t["Totalt påbörjade bostäder"] = t["Total nybyggnad"] + t["Ombyggnad"]
+    t["Befolkningsutveckling"] = pop.diff().round(-2)         # förändring av folkmängd mot föregående år
+    t = t.loc[t.index >= "2000"]
+
+    # Årssummor av kvartal är bara jämförbara för hela år – markera ofullständiga med *
+    short = set(n_new[n_new < 4].index) | set(n_reb[n_reb < 4].index)
+    t.index = [y + "*" if y in short else y for y in t.index]
+    table = t.T.round(0).astype("Int64")
+    st.dataframe(table)
+    if short:
+        st.caption("* Ofullständigt år (färre än fyra kvartal): årssumman är inte jämförbar med övriga år.")
+    st.download_button("📥 Hämta tabell", to_excel(table.rename_axis("").reset_index()),
+                       file_name="tabell_3_3.xlsx", mime=XLSX_MIME, key="dl_bp_tabell")
+
+
+# ───────────────────────── Huvudprogram ─────────────────────────
+# Obs: st.tabs kör koden i ALLA flikar vid varje interaktion. Med en radioknapp
+# körs bara vald sida, vilket gör appen betydligt snabbare.
+PAGES = {
+    "Datum": page_dates,
+    "Bostadsbestånd": page_bestand,
+    "Hushållens boende": page_boende,
+    "BKI": page_bki,
+    "KI": page_ki,
+    "Investeringar": page_invest,
+    "Ny- och ombyggnad": page_bygge,
+    "Eurostat": page_eurostat,
+    "BP": page_bp,
+}
+
+st.title("Statistik 📊")
+page = st.radio("Sida", list(PAGES), horizontal=True, label_visibility="collapsed")
+try:
+    PAGES[page]()
+except requests.RequestException as e:
+    st.error(f"Kunde inte hämta data just nu: {e}")
