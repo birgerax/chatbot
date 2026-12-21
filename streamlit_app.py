@@ -286,7 +286,7 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
     below = mode == LEGEND_BELOW or (mode == LEGEND_AUTO and n_series <= LEGEND_MAX_BELOW)
     rows = n_series if below else 0
     row_h = fs * 1.9 + 4
-    top, plot_h = 110, ui("chart_height", CHART_PLOT_H)
+    top, plot_h, left = 110, ui("chart_height", CHART_PLOT_H), 70  # left = ritytans vänstermarginal i px
     bottom = int(60 + row_h * rows + 40)
     longest = max(len(str(c)) for c in wide.columns)
     right = 40 if below else int(min(420, 60 + 0.6 * fs * longest))  # plats för legenden till höger
@@ -300,9 +300,9 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
     fig.update_layout(
         title=dict(text=f'{title}<br><span style="font-size:14px;color:#444;'
                         f'font-weight:normal">{subtitle}</span>',
-                   font=dict(size=18), xref="paper", x=0, xanchor="left"),  # i linje med ritytans vänsterkant
+                   font=dict(size=18), x=left / width, xanchor="left"),  # rubriken börjar där ritytan börjar
         width=width, height=top + plot_h + bottom, font=dict(size=fs),
-        plot_bgcolor="white", margin=dict(t=top, b=bottom, r=right, l=70),
+        plot_bgcolor="white", margin=dict(t=top, b=bottom, r=right, l=left),
         xaxis=dict(**axis, **xticks, tickangle=0,
                    ticks="outside", ticklen=5, tickcolor="#646464"),
         yaxis=dict(**axis, gridcolor="lightgray", title=y_title, range=y_range,
