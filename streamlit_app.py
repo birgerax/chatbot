@@ -165,6 +165,33 @@ def pretty(p):
     return p
 
 
+def period_to_date(p):
+    """'2021M05' → 2021-05-01, '2021K3'/'2021-Q3' → 2021-07-01, '2021' → 2021-01-01. Annars None."""
+    p = str(p)
+    if m := re.fullmatch(r"(\d{4})M(\d{2})", p):
+        return datetime(int(m[1]), int(m[2]), 1)
+    if m := re.fullmatch(r"(\d{4})-?[KQ]([1-4])", p):
+        return datetime(int(m[1]), 3 * (int(m[2]) - 1) + 1, 1)
+    if m := re.fullmatch(r"(\d{4})", p):
+        return datetime(int(m[1]), 1, 1)
+    return None
+
+
+def time_axis(periods, labels, max_ticks=8):
+    """x-värden och axelinställningar. Tidsaxel med årtal exakt vid 1 januari (lika långt mellan
+    alla årtal, ingen etikett för ett påbörjat år); faller tillbaka på kategoriaxel för andra index."""
+    dates = [period_to_date(p) for p in periods]
+    if all(d is not None for d in dates) and len(dates) > 1:
+        first_jan = dates[0].year + (0 if dates[0].month == 1 else 1)
+        n_years = dates[-1].year - first_jan + 1
+        if n_years >= 1:
+            step = max(1, math.ceil(n_years / max_ticks))
+            return dates, dict(type="date", range=[dates[0], dates[-1]], tick0=f"{first_jan}-01-01",
+                               dtick=f"M{12 * step}", tickformat="%Y")
+    tickvals, ticktext = year_ticks(labels, periods, max_ticks)
+    return labels, dict(tickvals=tickvals, ticktext=ticktext)
+
+
 def is_year_start(p):
     """Första perioden på året: 2021M01, 2021K1, 2021-Q1 eller ett årtal."""
     return bool(re.fullmatch(r"\d{4}(M01|K1|-Q1)?", str(p)))
@@ -241,15 +268,15 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
     subtitle = f"Senaste utfall: {labels[-1]}" if subtitle is None else subtitle
     key = key or hashlib.md5(f"{title}|{subtitle}|{list(wide.columns)}".encode()).hexdigest()[:10]
 
+    xs, xticks = time_axis(periods, labels)
     fig = go.Figure()
     for i, col in enumerate(wide.columns):
         fig.add_trace(go.Scatter(
-            x=labels, y=wide[col], name=str(col), mode="lines",
+            x=xs, y=wide[col], name=str(col), mode="lines", customdata=labels,
             line=dict(color=colors[i % len(colors)], width=2.6,
                       dash="dash" if col in dashed else "solid"),
-            hovertemplate=f"Tidpunkt: %{{x}}<br>{col}: %{{y:,.1f}}<extra></extra>"))
+            hovertemplate=f"Tidpunkt: %{{customdata}}<br>{col}: %{{y:,.1f}}<extra></extra>"))
 
-    tickvals, ticktext = year_ticks(labels, periods)
     # Plats under ritytan: x-axel, legend (en rad ≈ 4 serier) och källa
     below = ui("chart_legend", LEGEND_BELOW) == LEGEND_BELOW
     # Fast postbredd (längsta namnet) gör radbrytningen förutsägbar: antal rader beräknas exakt.
@@ -273,7 +300,7 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
                    font=dict(size=18), x=0.0, xanchor="left"),
         width=width, height=top + plot_h + bottom, font=dict(size=fs),
         plot_bgcolor="white", margin=dict(t=top, b=bottom, r=right, l=70),
-        xaxis=dict(**axis, tickvals=tickvals, ticktext=ticktext, tickangle=0,
+        xaxis=dict(**axis, **xticks, tickangle=0,
                    ticks="outside", ticklen=5, tickcolor="#646464"),
         yaxis=dict(**axis, gridcolor="lightgray", title=y_title, range=y_range,
                    ticksuffix=y_suffix),
