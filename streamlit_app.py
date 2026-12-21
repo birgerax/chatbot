@@ -313,7 +313,7 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
             dict(xref="paper", yref="paper", x=0, xshift=ui("chart_title_x", CHART_TITLE_X) - left,
                  y=1 + ui("chart_title_gap", CHART_TITLE_GAP) / plot_h, xanchor="left", yanchor="bottom", align="left", showarrow=False,
                  font=dict(size=18),
-                 text=f'{title}<br><span style="font-size:14px;color:#444">{subtitle}</span>'),
+                 text=f'<b>{title}</b><br><span style="font-size:14px;color:#444">{subtitle}</span>'),
             dict(xref="paper", yref="paper", x=0, y=-source_y, xanchor="left",
                  yanchor="bottom", showarrow=False, font=dict(size=12),
                  text=f'Källa: <a href="{source_url}">{source}</a>')])
