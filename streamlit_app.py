@@ -221,6 +221,17 @@ def ui(name, default):
     return st.session_state.get(name, default)
 
 
+def legend_rows(names, avail_px, fs):
+    """Uppskattar hur många rader en liggande legend får när posterna radbryts."""
+    rows, used = 1, 0
+    for n in names:
+        w = 40 + 0.58 * fs * len(str(n))  # symbol + text + mellanrum
+        if used and used + w > avail_px:
+            rows, used = rows + 1, 0
+        used += w
+    return rows
+
+
 def line_chart(wide, title, source, source_url, subtitle=None, colors=None, width=None,
                y_title=None, y_range=None, y_suffix=None, dashed=("Total", "Totalt"), key=None):
     """EN funktion för alla linjediagram. `wide`: index = period, kolumner = serier."""
@@ -244,12 +255,13 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
     tickvals, ticktext = year_ticks(labels, periods)
     # Plats under ritytan: x-axel, legend (en rad ≈ 4 serier) och källa
     below = ui("chart_legend", LEGEND_BELOW) == LEGEND_BELOW
-    rows = math.ceil(len(wide.columns) / 4) if below else 0
+    rows = legend_rows(wide.columns, width - 70 - 40, fs) if below else 0
+    row_h = fs * 1.6 + 4
     top, plot_h = 110, ui("chart_height", CHART_PLOT_H)
-    bottom = 60 + 26 * rows + 40
+    bottom = int(60 + row_h * rows + 40)
     right = 40 if below else 230          # plats för legenden till höger
     legend_y = 45 / plot_h
-    source_y = (45 + 26 * rows + 12) / plot_h
+    source_y = (45 + row_h * rows + 16) / plot_h
     legend = (dict(orientation="h", x=0, y=-legend_y, xanchor="left", yanchor="top", font=dict(size=fs))
               if below else dict(orientation="v", x=1.02, y=1, xanchor="left", yanchor="top",
                                  font=dict(size=fs)))
