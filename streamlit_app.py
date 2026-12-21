@@ -76,13 +76,39 @@ def px_fetch(url, selections, names=None):
     return df
 
 
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def px_meta(url):
+    """Vilka värden som finns per variabel i en PxWeb-tabell (GET)."""
+    r = requests.get(url, timeout=TIMEOUT)
+    r.raise_for_status()
+    return {v["code"]: set(v["values"]) for v in json.loads(r.content.decode("utf-8-sig"))["variables"]}
+
+
+def px_filter(url, selections):
+    """Tar bort efterfrågade värden som inte längre finns i tabellen och returnerar
+    (selektioner, borttagna värden). PxWeb svarar annars 404 på hela anropet."""
+    try:
+        meta = px_meta(url)
+    except (requests.RequestException, KeyError, ValueError, TypeError):
+        return selections, []
+    out, dropped = [], []
+    for sel in selections:
+        f = sel["selection"]
+        if f["filter"] == "item" and sel["code"] in meta:
+            keep = [v for v in f["values"] if v in meta[sel["code"]]]
+            dropped += [v for v in f["values"] if v not in keep]
+            sel = {**sel, "selection": {**f, "values": keep}}
+        out.append(sel)
+    return out, dropped
+
+
 @st.cache_data(ttl=24 * 3600, show_spinner="Hämtar data från Eurostat …")
 def eurostat_wide(code, filters, geos=("SE", "EU27_2020", "DK", "NO", "FI")):
     """Eurostat-tabell → DataFrame med perioder som index och länder som kolumner."""
     df = eurostat.get_data_df(code, filter_pars=filters)
     geo_col = next(c for c in df.columns if str(c).startswith("geo"))
     df = df.rename(columns={geo_col: "geo"})
-    df = df[df["geo"].isin(geos)]
+    df = df[df["geo"].isin(geos)].drop_duplicates(subset="geo")  # första raden per land, som i originalet
     periods = [c for c in df.columns if isinstance(c, str) and c[:4].isdigit()]
     long = df.melt(id_vars="geo", value_vars=periods, var_name="period", value_name="value")
     wide = long.pivot(index="period", columns="geo", values="value").sort_index()
@@ -151,8 +177,14 @@ def download_buttons(fig, df, key):
                        mime=XLSX_MIME, key=f"dl_xls_{key}")
 
 
+def show_fig(fig, df, key):
+    """Visa en figur och erbjud nedladdning av figur och data."""
+    st.plotly_chart(fig, config=PLOT_CONFIG, key=f"plot_{key}")
+    download_buttons(fig, df, key)
+
+
 def line_chart(wide, title, source, source_url, subtitle=None, colors=None, width=700,
-               y_title=None, y_range=None, dashed=("Total", "Totalt"), key=None):
+               y_title=None, y_range=None, y_suffix=None, dashed=("Total", "Totalt"), key=None):
     """EN funktion för alla linjediagram. `wide`: index = period, kolumner = serier."""
     wide = wide.dropna(how="all")
     periods = list(wide.index)
@@ -179,13 +211,13 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
         plot_bgcolor="white", margin=dict(t=110, b=70, r=80, l=60),
         xaxis=dict(**axis, tickvals=tickvals, ticktext=ticktext, tickangle=0,
                    ticks="outside", ticklen=5, tickcolor="#646464"),
-        yaxis=dict(**axis, gridcolor="lightgray", title=y_title, range=y_range),
+        yaxis=dict(**axis, gridcolor="lightgray", title=y_title, range=y_range,
+                   ticksuffix=y_suffix),
         legend=dict(x=1.02, y=1, font=dict(family="Monaco, monospace", size=12)),
         annotations=[dict(xref="paper", yref="paper", x=0, y=-0.12, xanchor="left",
                           yanchor="top", showarrow=False, font=dict(size=12),
                           text=f'Källa: <a href="{source_url}">{source}</a>')])
-    st.plotly_chart(fig, config=PLOT_CONFIG, key=f"plot_{key}")
-    download_buttons(fig, wide.rename_axis("Period").reset_index(), key)
+    show_fig(fig, wide.rename_axis("Period").reset_index(), key)
     return fig
 
 
@@ -272,6 +304,46 @@ def page_dates():
 
 
 # ───────────────────────── Sida: Bostadsbestånd ─────────────────────────
+HUS_COLOR = {"SMÅHUS": "rgb(8,48,107)", "FLERBOST": "rgb(204,0,0)",
+             "ÖVRHUS": "rgb(0,128,0)", "SPEC": "rgb(255,165,0)"}
+HUS_NAME = {"SMÅHUS": "Småhus", "FLERBOST": "Flerbostadshus", "ÖVRHUS": "Övriga hus", "SPEC": "Specialbostäder"}
+UPPL_NAME = {"1": "hyresrätt", "2": "bostadsrätt", "3": "äganderätt", "ÖVRIGT": "uppgift saknas"}
+UPPL_SHADE = {"1": 1.0, "2": 0.75, "3": 0.5, "ÖVRIGT": 0.3}  # samma färg per hustyp, nyans per upplåtelseform
+
+
+def bestand_detalj(raw, src):
+    """Staplade diagram (antal och andel) och cirkeldiagram för senaste år: hustyp × upplåtelseform."""
+    w = raw.pivot_table(index="Tid", columns=["Hustyp", "Upplatelseform"], values="value", aggfunc="sum")
+    cols = [(h, t) for h in HUS_COLOR for t in UPPL_NAME if (h, t) in w.columns]
+    w = w[cols]
+    label = lambda h, t: f"{HUS_NAME[h]}, {UPPL_NAME[t]}"
+    for pct in (False, True):
+        data = w.div(w.sum(axis=1), axis=0) * 100 if pct else w
+        fig = go.Figure()
+        for h, t in cols:
+            fig.add_trace(go.Bar(x=list(data.index), y=data[(h, t)], name=label(h, t),
+                                 marker_color=HUS_COLOR[h], opacity=UPPL_SHADE[t]))
+        fig.update_layout(
+            barmode="stack", template="plotly_white", width=800, height=500,
+            title="Andel lägenheter efter hustyp och upplåtelseform" if pct
+                  else "Antal lägenheter efter hustyp och upplåtelseform",
+            xaxis_title="År", yaxis_title="Andel (%)" if pct else "Antal lägenheter",
+            legend_title="Hustyp och upplåtelseform",
+            annotations=[dict(xref="paper", yref="paper", x=0, y=-0.2, showarrow=False, xanchor="left",
+                              text=f'Källa: <a href="{src}">SCB</a>' + (" och egna beräkningar" if pct else ""))])
+        flat = data.copy()
+        flat.columns = [label(h, t) for h, t in cols]
+        show_fig(fig, flat.rename_axis("År").reset_index(), f"bestand_stack_{pct}")
+
+    last = w.index[-1]
+    pie = go.Figure(go.Pie(labels=[label(h, t) for h, t in cols], values=[w.loc[last, c] for c in cols],
+                           marker=dict(colors=[HUS_COLOR[h] for h, _ in cols], line=dict(color="white", width=2)),
+                           hole=0.3))
+    pie.update_layout(title=f"Andel lägenheter efter hustyp och upplåtelseform, år {last}",
+                      template="plotly_white")
+    st.plotly_chart(pie, key="bestand_pie")
+
+
 def page_bestand():
     url = SCB_API + "BO/BO0104/BO0104D/BO0104T04"
     src = SCB_DB + "BO__BO0104__BO0104D/BO0104T04/"
@@ -300,6 +372,7 @@ def page_bestand():
     # OBS: andelarna för hustyp inkluderar 'ÖVRIGT' i nämnaren, som i originalet.
     line_chart(shares(by_hus), "Andel lägenheter efter hustyp och år",
                "SCB och egna beräkningar", src, subtitle="", width=600, y_title="Procent")
+    bestand_detalj(raw, src)
 
 
 # ───────────────────────── Sida: Hushållens boende ─────────────────────────
@@ -376,14 +449,73 @@ def page_bki():
             [list(parts)].rename(columns=parts))
     line_chart(rebase(comp, base).loc[base:], f"Byggkostnadsindex för {choice.lower()}",
                "SCB och egna beräkningar", src, subtitle="Index, januari 2021 = 100", width=600)
+    line_chart(yoy(comp).loc[base:], f"Byggkostnadsindex för {choice.lower()}",
+               "SCB och egna beräkningar", src, subtitle="Årlig procentuell förändring", width=600)
+
+    # ── Flerbostadshus efter byggnadsmaterial (BKIMAM, index 1968 = 100)
+    st.subheader("Flerbostadshus efter byggnadsmaterial", divider=True)
+    mat_names = {"TRA": "Trävaror", "BET": "Betong", "SNICK": "Snickerier", "JOS": "Järn- och stålvaror",
+                 "DARM": "Armeringsstål", "VIT": "Vita varor", "GOLV": "Golvmaterial",
+                 "MAL": "Material för målning", "OVR": "Övrigt byggmaterial",
+                 "BTOT": "Byggmästerivaror total", "VS": "VVS-material", "EL": "El-material"}
+    m = px_fetch(SCB_API + "PR/PR0502/PR0502A/BKIMAM", [], names=("Material", "Tid"))
+    mat = m.pivot(index="Tid", columns="Material", values="value").rename(columns=mat_names)
+    msrc = SCB_DB + "PR__PR0502__PR0502A/BKIMAM/"
+    # Originalet visade från rad 72 (iloc[72:]); behållet här – kontrollera att det är avsett.
+    shown = mat.iloc[72:]
+    line_chart(shown, "Byggkostnadsindex för flerbostadshus efter byggnadsmaterial", "SCB", msrc,
+               subtitle="Index, 1968 = 100", width=700, y_range=[97, auto_range(shown)[1]])
+    line_chart(yoy(mat).iloc[72:], "Byggkostnadsindex för flerbostadshus efter byggnadsmaterial",
+               "SCB och egna beräkningar", msrc, subtitle="Årlig procentuell förändring", width=700)
 
 
 # ───────────────────────── Sida: Ny- och ombyggnad ─────────────────────────
+UPPL = {"1": "Hyresrätt", "2": "Bostadsrätt", "3": "Äganderätt"}
+
+
+def bygge_fardiga_ar():
+    """Färdigställda bostäder per år, andelar och upplåtelseform."""
+    reg = px("Region", ["00"], "vs:RegionRiket99")
+    hus = px("Hustyp", ["FLERBO", "SMÅHUS"])
+    src = SCB_DB + "BO__BO0101__BO0101A/LghReHustypAr/"
+    raw = px_fetch(SCB_API + "BO/BO0101/BO0101A/LghReHustypAr", [reg, hus, px("ContentsCode", ["BO0101A5"])],
+                   names=("Region", "Hustyp", "Tid"))
+    w = (raw.pivot(index="Tid", columns="Hustyp", values="value")
+         .rename(columns={"FLERBO": "Flerbostadshus", "SMÅHUS": "Småhus"}).tail(61))
+    st.subheader("Per år", divider=True)
+    line_chart(w, "Färdigställda bostäder per år", "SCB", src, width=600)
+    line_chart(shares(w), "Andel färdigställda bostäder per år och hustyp", "SCB och egna beräkningar",
+               src, width=600, y_title="Procent")
+
+    src2 = SCB_DB + "BO__BO0101__BO0101A/LghReHtypUfAr/"
+    raw = px_fetch(SCB_API + "BO/BO0101/BO0101A/LghReHtypUfAr",
+                   [reg, hus, px("Upplatelseform", list(UPPL))], names=("Region", "Hustyp", "Uppl", "Tid"))
+    for code, name in (("FLERBO", "flerbostadshus"), ("SMÅHUS", "småhus")):
+        u = (raw[raw["Hustyp"] == code].pivot(index="Tid", columns="Uppl", values="value")
+             [list(UPPL)].rename(columns=UPPL).tail(61))
+        line_chart(u, f"Färdigställda {name} per år och upplåtelseform", "SCB", src2, width=600,
+                   colors=PALETTE[:3])
+
+
+def bygge_ombyggnad():
+    """Nettoförändring av lägenheter genom ombyggnad av flerbostadshus."""
+    src = SCB_DB + "BO__BO0101__BO0101B/LagenhetOmbNKv/"
+    for code, what in (("000001O2", "påbörjad"), ("000001O1", "färdigställd")):
+        raw = px_fetch(SCB_API + "BO/BO0101/BO0101B/LagenhetOmbNKv",
+                       [px("Region", ["00"], "vs:RegionRiket99"), px("ContentsCode", [code])],
+                       names=("Region", "Tid"))
+        w = raw.set_index("Tid")[["value"]].rename(columns={"value": "Ombyggnad"}).sort_index()
+        line_chart(w, f"Nettoförändring: {what} ombyggnad av flerbostadshus", "SCB", src, width=500)
+
+
 def page_bygge():
+    kinds = {"Påbörjade": "BO0101A4", "Färdigställda": "BO0101A3"}
+    kind = st.selectbox("Välj ett alternativ:", ["Påbörjade", "Färdigställda", "Ombyggnad"])
+    if kind == "Ombyggnad":
+        bygge_ombyggnad()
+        return
     url = SCB_API + "BO/BO0101/BO0101C/LagenhetNyKv16"
     src = SCB_DB + "BO__BO0101__BO0101C/LagenhetNyKv16/"
-    kinds = {"Påbörjade": "BO0101A4", "Färdigställda": "BO0101A3"}
-    kind = st.selectbox("Välj ett alternativ:", list(kinds))
     raw = px_fetch(url, [px("Region", ["00"], "vs:RegionRiket99"),
                          px("Hustyp", ["FLERBO", "SMÅHUS"]),
                          px("ContentsCode", [kinds[kind]])],
@@ -398,56 +530,100 @@ def page_bygge():
     rolling["Totalt"] = rolling[["Flerbostadshus", "Småhus"]].sum(axis=1)
     line_chart(rolling, f"{kind} bostäder (rullande årstal)", "SCB och egna beräkningar", src, width=600)
 
+    if kind == "Färdigställda":
+        bygge_fardiga_ar()
+    else:
+        st.subheader("Uppräknade värden", divider=True)
+        base = "https://www.scb.se/hitta-statistik/statistik-efter-amne/boende-bebyggelse-och-mark/byggande-och-ombyggnad/bygglov-nybyggnad-och-ombyggnad/pong/tabell-och-diagram/nybyggnad/"
+        st.markdown(f"- [Påbörjade nybyggda bostadslägenheter]({base}paborjade-nybyggda-bostadslagenheter/)\n"
+                    f"- [Nybyggnad av bostäder, översiktstabell (preliminära siffror)]"
+                    f"({base}nybyggnad-av-bostader-oversiktstabell-preliminara-siffror/)")
+
 
 # ───────────────────────── Sida: Eurostat ─────────────────────────
 # En rad per diagram i stället för ett kodblock per diagram. `start` ersätter
 # de tidigare positionsindexen [28:], [20:], [44:], som flyttar sig när nya
 # kvartal publiceras. Kontrollera att startperioderna motsvarar de gamla.
+EB = "https://ec.europa.eu/eurostat/databrowser/view/"
+G1, G2, G3 = "Bygglov, priser och kostnader", "Boendeutgifter och trångboddhet", "Investeringar"
 EUROSTAT_CHARTS = [
-    dict(title="Kvm beviljade bygglov för bostäder (golvyta)", code="sts_cobp_q",
+    dict(group=G1, title="Kvm beviljade bygglov för bostäder (golvyta)", code="sts_cobp_q",
          filters={"startPeriod": "2008-Q3", "indic_bt": "BPRM_SQM", "cpa2_1": "CPA_F41001",
                   "s_adj": "NSA", "unit": "PCH_SM"},
-         start="2015-Q3", subtitle="Årlig procentuell förändring",
-         url="https://ec.europa.eu/eurostat/databrowser/view/STS_COBP_Q/default/table"),
-    dict(title="Bostadsprisindex, total", code="prc_hpi_q",
+         start="2015-Q3", subtitle="Årlig procentuell förändring", url=EB + "STS_COBP_Q/default/table"),
+    dict(group=G1, title="Bostadsprisindex, total", code="prc_hpi_q",
          filters={"startPeriod": "2008-Q3", "purchase": "TOTAL", "unit": "I15_Q"},
-         start="2015-Q3", subtitle="Index 2015=100",
-         url="https://ec.europa.eu/eurostat/databrowser/view/PRC_HPI_Q/default/table"),
-    dict(title="Byggkostnadsindex, nya bostadshus", code="sts_copi_q",
+         start="2015-Q3", subtitle="Index 2015=100", url=EB + "PRC_HPI_Q/default/table"),
+    dict(group=G1, title="Byggkostnadsindex, nya bostadshus", code="sts_copi_q",
          filters={"startPeriod": "2011-Q1", "indic_bt": "COST", "unit": "I15"},
-         start="2016-Q1", subtitle="Index 2015=100",
-         url="https://ec.europa.eu/eurostat/databrowser/view/STS_COPI_Q/default/table"),
-    dict(title="Byggkostnadsindex, nya bostadshus", code="sts_copi_q",
+         start="2016-Q1", subtitle="Index 2015=100", url=EB + "STS_COPI_Q/default/table"),
+    dict(group=G1, title="Byggkostnadsindex, nya bostadshus", code="sts_copi_q",
+         filters={"startPeriod": "2011-Q1", "indic_bt": "COST", "unit": "PCH_SM"},
+         start="2016-Q1", subtitle="Årlig procentuell förändring", url=EB + "STS_COPI_Q/default/table"),
+    dict(group=G1, title="Byggkostnadsindex, nya bostadshus", code="sts_copi_q",
          filters={"startPeriod": "2011-Q1", "indic_bt": "COST", "unit": "I21"},
-         start="2022-Q1", subtitle="Index 2021=100",
-         url="https://ec.europa.eu/eurostat/databrowser/view/STS_COPI_Q/default/table"),
-    dict(title="Hushåll med boendeutgifter över 40% av disponibel inkomst", code="ilc_lvho07a",
+         start="2022-Q1", subtitle="Index 2021=100", url=EB + "STS_COPI_Q/default/table"),
+
+    dict(group=G2, title="Hushåll med boendeutgifter över 40% av disponibel inkomst", code="ilc_lvho07d",
+         filters={"startPeriod": "2010", "deg_urb": "DEG1"}, start="2010", subtitle="I städer",
+         y_title="Procent",
+         url=EB + "ILC_LVHO07D__custom_7140801/bookmark/table?lang=en&bookmarkId=411e17fd-9b03-4729-8ad9-ea4844481e08"),
+    dict(group=G2, title="Hushåll med boendeutgifter över 40% av disponibel inkomst", code="ilc_lvho07a",
          filters={"age": "TOTAL", "sex": "T", "incgrp": "TOTAL", "rskpovth": "TOTAL"},
          start="2010", subtitle="Hela befolkningen", y_title="Procent",
-         url="https://ec.europa.eu/eurostat/databrowser/view/ILC_LVHO07A/default/table?lang=en"),
-    dict(title="Hushåll med boendeutgifter över 40% av disponibel inkomst", code="ilc_lvho07a",
+         url=EB + "ILC_LVHO07A__custom_12778359/default/table?lang=en"),
+    dict(group=G2, title="Hushåll med boendeutgifter över 40% av disponibel inkomst", code="ilc_lvho07a",
          filters={"age": "TOTAL", "sex": "T", "incgrp": "TOTAL", "rskpovth": "B_60"},
          start="2010", subtitle="I riskzonen för fattigdom", y_title="Procent",
-         url="https://ec.europa.eu/eurostat/databrowser/view/ILC_LVHO07A/default/table?lang=en"),
+         url=EB + "ILC_LVHO07A__custom_12778359/default/table?lang=en"),
+    dict(group=G2, title="Boendekostnadens andel av hushållens disponibla inkomst", code="ilc_mded01",
+         filters={"startPeriod": "2010", "deg_urb": "DEG1", "hhtyp": "TOTAL", "incgrp": "TOTAL",
+                  "hhcomp": "TOTAL", "rskpovth": "TOTAL"},
+         start="2010", subtitle="Hela befolkningen", y_title="Procent",
+         url=EB + "ILC_MDED01__custom_7140904/bookmark/table?lang=en&bookmarkId=659e8061-cde5-4ddb-b633-7cff3c16b7bd"),
+    dict(group=G2, title="Boendekostnadens andel av hushållens disponibla inkomst", code="ilc_mded01",
+         filters={"startPeriod": "2010", "deg_urb": "DEG1", "hhtyp": "TOTAL", "incgrp": "B_MD60",
+                  "hhcomp": "TOTAL", "rskpovth": "B_60"},
+         start="2010", subtitle="I riskzonen för fattigdom", y_title="Procent",
+         url=EB + "ILC_MDED01__custom_7140904/bookmark/table?lang=en&bookmarkId=659e8061-cde5-4ddb-b633-7cff3c16b7bd"),
+    dict(group=G2, title="Andel av befolkningen i trångbodda hushåll", code="ilc_lvho05a",
+         filters={"startPeriod": "2010", "age": "TOTAL", "incgrp": "TOTAL", "sex": "T", "rskpovth": "TOTAL"},
+         start="2010", subtitle="Hela befolkningen", y_title="Procent",
+         url=EB + "ILC_LVHO05A__custom_7141011/bookmark/table?lang=en&bookmarkId=ac6efb37-3f2f-4b65-9cd6-88e05c335bc1"),
+    dict(group=G2, title="Andel av befolkningen i trångbodda hushåll", code="ilc_lvho05a",
+         filters={"startPeriod": "2010", "age": "TOTAL", "incgrp": "B_MD60", "sex": "T", "rskpovth": "B_60"},
+         start="2010", subtitle="I riskzonen för fattigdom", y_title="Procent",
+         url=EB + "ilc_lvho05a/default/table?lang=en"),
+
+    dict(group=G3, title="Andel bostadsinvesteringar av BNP", code="nama_10_an6",
+         filters={"freq": "A", "unit": "PC_GDP", "asset10": "N111G"},
+         start="2008", subtitle="Bruttoinvesteringar", y_suffix=" %",
+         url=EB + "nama_10_an6__custom_12695327/bookmark/table?lang=en&bookmarkId=58012838-134a-4845-8e0b-0444203bc9a0"),
+    dict(group=G3, title="Andel bygginvesteringar av BNP", code="nama_10_an6",
+         filters={"freq": "A", "unit": "PC_GDP", "asset10": "N11KG"},
+         start="2008", subtitle="Bruttoinvesteringar", y_suffix=" %",
+         url=EB + "nama_10_an6__custom_12695327/bookmark/table?lang=en&bookmarkId=58012838-134a-4845-8e0b-0444203bc9a0"),
 ]
 
 
 def page_eurostat():
-    for c in EUROSTAT_CHARTS:
+    group = st.radio("Visa:", [G1, G2, G3], horizontal=True)  # renderar bara vald grupp
+    for c in (c for c in EUROSTAT_CHARTS if c["group"] == group):
         try:
             wide = eurostat_wide(c["code"], c["filters"]).loc[c["start"]:]
         except Exception as e:  # ett trasigt dataset ska inte stoppa resten av sidan
             st.warning(f"Kunde inte hämta {c['code']}: {e}")
             continue
-        line_chart(wide, c["title"], "Eurostat", c["url"], subtitle=c["subtitle"],
-                   colors=EU_COLORS, width=600, y_title=c.get("y_title"))
+        line_chart(wide, c["title"], "Eurostat", c["url"], subtitle=c["subtitle"], colors=EU_COLORS,
+                   width=600, y_title=c.get("y_title"), y_suffix=c.get("y_suffix"))
 
 
 # ───────────────────────── Sida: KI (Konjunkturbarometern) ─────────────────────────
-KI_GROUPS = {"BBYG": "Byggindustri (SNI 41-43)", "BBOA": "Bygg & anläggning (SNI 41-42)",
-             "B41000": "Husbyggande (SNI 41)", "B42000": "Anläggningsverksamhet (SNI 42)",
+# BBOA (Husbyggande och anläggningsarbeten, SNI 41–42) togs bort av KI i nov 2026.
+KI_GROUPS = {"BBYG": "Byggindustri (SNI 41-43)", "B41000": "Husbyggande (SNI 41)",
+             "B42000": "Anläggningsverksamhet (SNI 42)",
              "B43000": "Specialiserad byggverksamhet (SNI 43)", "BTOT": "Totala näringslivet"}
-KI_COLORS = ["#A2B1B3", "#D9CC00", "#2BB2F7", "#509D00", "#004B84", "#E87502"]
+KI_COLORS = ["#A2B1B3", "#2BB2F7", "#509D00", "#004B84", "#E87502"]  # i samma ordning som KI_GROUPS
 KI_COLORS_2 = ["#0072B2", "#FFC20A", "#DC4405", "#009E73", "#9850D5", "#F79F1F"]
 KI_WEB = "https://statistik.konj.se/PxWeb/pxweb/sv/KonjBar/KonjBar__"
 KI_SRC = "Konjunkturinstitutet"
@@ -468,13 +644,16 @@ def ki_foretag(fragor, serie):
 
 
 def ki_konfidens():
-    raw = px_fetch(KI_API + "indikatorer/Indikatorm.px",
-                   [px("Indikator", list(KI_GROUPS))], names=("Indikator", "Tid"))
+    url = KI_API + "indikatorer/Indikatorm.px"
+    sel, dropped = px_filter(url, [px("Indikator", list(KI_GROUPS))])
+    if dropped:
+        st.caption("Dessa serier finns inte längre i KI:s databas och visas inte: " + ", ".join(dropped))
+    raw = px_fetch(url, sel, names=("Indikator", "Tid"))
     w = ki_series(raw, "Indikator", KI_GROUPS)
     line_chart(w, "Konfidensindikatorn", KI_SRC, KI_WEB + "indikatorer/Indikatorm.px/",
                subtitle="Index medelvärde = 100", colors=KI_COLORS, width=700,
                y_range=auto_range(w, index=True))
-    metrics(w, ["Bygg & anläggning (SNI 41-42)", "Husbyggande (SNI 41)",
+    metrics(w, ["Byggindustri (SNI 41-43)", "Husbyggande (SNI 41)",
                 "Anläggningsverksamhet (SNI 42)"], pct=False)
 
 
