@@ -165,14 +165,22 @@ def pretty(p):
     return p
 
 
+def is_year_start(p):
+    """Första perioden på året: 2021M01, 2021K1, 2021-Q1 eller ett årtal."""
+    return bool(re.fullmatch(r"\d{4}(M01|K1|-Q1)?", str(p)))
+
+
 def year_ticks(labels, periods, max_ticks=8):
-    """Ett tick per år (första perioden), glesat till högst max_ticks."""
-    firsts = {}
-    for lab, p in zip(labels, periods):
-        firsts.setdefault(str(p)[:4], lab)
-    items = list(firsts.items())
+    """Ticks vid årsskiften, jämnt glesade (alla ligger lika långt från varandra).
+    Faller tillbaka på första perioden per år om serien har färre än två årsskiften."""
+    items = [(lab, str(p)[:4]) for lab, p in zip(labels, periods) if is_year_start(p)]
+    if len(items) < 2:
+        firsts = {}
+        for lab, p in zip(labels, periods):
+            firsts.setdefault(str(p)[:4], lab)
+        items = [(lab, y) for y, lab in firsts.items()]
     items = items[:: max(1, math.ceil(len(items) / max_ticks))]
-    return [v for _, v in items], [k for k, _ in items]
+    return [lab for lab, _ in items], [y for _, y in items]
 
 
 def sv(x, d=1):
@@ -221,17 +229,6 @@ def ui(name, default):
     return st.session_state.get(name, default)
 
 
-def legend_rows(names, avail_px, fs):
-    """Uppskattar hur många rader en liggande legend får när posterna radbryts."""
-    rows, used = 1, 0
-    for n in names:
-        w = 40 + 0.58 * fs * len(str(n))  # symbol + text + mellanrum
-        if used and used + w > avail_px:
-            rows, used = rows + 1, 0
-        used += w
-    return rows
-
-
 def line_chart(wide, title, source, source_url, subtitle=None, colors=None, width=None,
                y_title=None, y_range=None, y_suffix=None, dashed=("Total", "Totalt"), key=None):
     """EN funktion för alla linjediagram. `wide`: index = period, kolumner = serier."""
@@ -255,14 +252,18 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
     tickvals, ticktext = year_ticks(labels, periods)
     # Plats under ritytan: x-axel, legend (en rad ≈ 4 serier) och källa
     below = ui("chart_legend", LEGEND_BELOW) == LEGEND_BELOW
-    rows = legend_rows(wide.columns, width - 70 - 40, fs) if below else 0
-    row_h = fs * 1.6 + 4
+    # Fast postbredd (längsta namnet) gör radbrytningen förutsägbar: antal rader beräknas exakt.
+    avail = width - 70 - 40
+    entry_w = int(min(avail, 44 + 0.62 * fs * max(len(str(c)) for c in wide.columns)))
+    rows = math.ceil(len(wide.columns) / max(1, avail // entry_w)) if below else 0
+    row_h = fs * 1.9 + 4
     top, plot_h = 110, ui("chart_height", CHART_PLOT_H)
     bottom = int(60 + row_h * rows + 40)
     right = 40 if below else 230          # plats för legenden till höger
     legend_y = 45 / plot_h
-    source_y = (45 + row_h * rows + 16) / plot_h
-    legend = (dict(orientation="h", x=0, y=-legend_y, xanchor="left", yanchor="top", font=dict(size=fs))
+    source_y = (bottom - 10) / plot_h      # källraden ligger alltid 10 px från figurens nederkant
+    legend = (dict(orientation="h", x=0, y=-legend_y, xanchor="left", yanchor="top", font=dict(size=fs),
+                   entrywidth=entry_w, entrywidthmode="pixels")
               if below else dict(orientation="v", x=1.02, y=1, xanchor="left", yanchor="top",
                                  font=dict(size=fs)))
     axis = dict(showline=True, linewidth=1, linecolor="black", mirror=True)
@@ -278,7 +279,7 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
                    ticksuffix=y_suffix),
         legend=legend,
         annotations=[dict(xref="paper", yref="paper", x=0, y=-source_y, xanchor="left",
-                          yanchor="top", showarrow=False, font=dict(size=12),
+                          yanchor="bottom", showarrow=False, font=dict(size=12),
                           text=f'Källa: <a href="{source_url}">{source}</a>')])
     show_fig(fig, wide.rename_axis("Period").reset_index(), key)
     return fig
