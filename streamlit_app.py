@@ -300,7 +300,7 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
     fig.update_layout(
         title=dict(text=f'{title}<br><span style="font-size:14px;color:#444;'
                         f'font-weight:normal">{subtitle}</span>',
-                   font=dict(size=18), x=0.0, xanchor="left"),
+                   font=dict(size=18), xref="paper", x=0, xanchor="left"),  # i linje med ritytans vänsterkant
         width=width, height=top + plot_h + bottom, font=dict(size=fs),
         plot_bgcolor="white", margin=dict(t=top, b=bottom, r=right, l=70),
         xaxis=dict(**axis, **xticks, tickangle=0,
