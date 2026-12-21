@@ -256,6 +256,18 @@ def ui(name, default):
     return st.session_state.get(name, default)
 
 
+def legend_rows(names, avail_px, fs):
+    """Försiktig uppskattning (hellre för många rader än för få) av antal rader i en liggande legend
+    där posterna flyter fritt och radbryts."""
+    rows, used = 1, 0
+    for n in names:
+        w = 50 + 0.62 * fs * len(str(n))
+        if used and used + w > avail_px:
+            rows, used = rows + 1, 0
+        used += w
+    return rows
+
+
 def line_chart(wide, title, source, source_url, subtitle=None, colors=None, width=None,
                y_title=None, y_range=None, y_suffix=None, dashed=("Total", "Totalt"), key=None):
     """EN funktion för alla linjediagram. `wide`: index = period, kolumner = serier."""
@@ -279,18 +291,16 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
 
     # Plats under ritytan: x-axel, legend (en rad ≈ 4 serier) och källa
     below = ui("chart_legend", LEGEND_BELOW) == LEGEND_BELOW
-    # Fast postbredd (längsta namnet) gör radbrytningen förutsägbar: antal rader beräknas exakt.
-    avail = width - 70 - 40
-    entry_w = int(min(avail, 44 + 0.62 * fs * max(len(str(c)) for c in wide.columns)))
-    rows = math.ceil(len(wide.columns) / max(1, avail // entry_w)) if below else 0
+    # Posterna flyter fritt (kompakt legend). Uppskattningen är försiktig och källraden är förankrad
+    # vid figurens nederkant, så de kan inte hamna i varandra.
+    rows = legend_rows(wide.columns, width - 70 - 40, fs) if below else 0
     row_h = fs * 1.9 + 4
     top, plot_h = 110, ui("chart_height", CHART_PLOT_H)
     bottom = int(60 + row_h * rows + 40)
     right = 40 if below else 230          # plats för legenden till höger
     legend_y = 45 / plot_h
     source_y = (bottom - 10) / plot_h      # källraden ligger alltid 10 px från figurens nederkant
-    legend = (dict(orientation="h", x=0, y=-legend_y, xanchor="left", yanchor="top", font=dict(size=fs),
-                   entrywidth=entry_w, entrywidthmode="pixels")
+    legend = (dict(orientation="h", x=0, y=-legend_y, xanchor="left", yanchor="top", font=dict(size=fs))
               if below else dict(orientation="v", x=1.02, y=1, xanchor="left", yanchor="top",
                                  font=dict(size=fs)))
     axis = dict(showline=True, linewidth=1, linecolor="black", mirror=True)
