@@ -29,7 +29,8 @@ TIMEOUT = 30
 CHART_WIDTH = 650  # standardvärden; kan ändras med reglagen i sidopanelen
 CHART_PLOT_H = 300
 CHART_FONT = 12
-LEGEND_BELOW, LEGEND_RIGHT = "Under diagrammet", "Till höger"
+LEGEND_AUTO, LEGEND_BELOW, LEGEND_RIGHT = "Automatiskt", "Under diagrammet", "Till höger"
+LEGEND_MAX_BELOW = 3  # automatiskt läge: legend under diagrammet endast för så här få serier
 MONTHS = ["jan", "feb", "mar", "apr", "maj", "jun", "jul", "aug", "sep", "okt", "nov", "dec"]
 PALETTE = ["rgb(8,48,107)", "rgb(204,0,0)", "rgb(0,128,0)", "rgb(255,165,0)",
            "#004B84", "#E87502", "rgb(128,0,128)", "rgb(0,128,128)"]
@@ -256,18 +257,6 @@ def ui(name, default):
     return st.session_state.get(name, default)
 
 
-def legend_rows(names, avail_px, fs):
-    """Försiktig uppskattning (hellre för många rader än för få) av antal rader i en liggande legend
-    där posterna flyter fritt och radbryts."""
-    rows, used = 1, 0
-    for n in names:
-        w = 50 + 0.62 * fs * len(str(n))
-        if used and used + w > avail_px:
-            rows, used = rows + 1, 0
-        used += w
-    return rows
-
-
 def line_chart(wide, title, source, source_url, subtitle=None, colors=None, width=None,
                y_title=None, y_range=None, y_suffix=None, dashed=("Total", "Totalt"), key=None):
     """EN funktion för alla linjediagram. `wide`: index = period, kolumner = serier."""
@@ -289,15 +278,19 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
                       dash="dash" if col in dashed else "solid"),
             hovertemplate=f"Tidpunkt: %{{customdata}}<br>{col}: %{{y:,.1f}}<extra></extra>"))
 
-    # Plats under ritytan: x-axel, legend (en rad ≈ 4 serier) och källa
-    below = ui("chart_legend", LEGEND_BELOW) == LEGEND_BELOW
-    # Posterna flyter fritt (kompakt legend). Uppskattningen är försiktig och källraden är förankrad
-    # vid figurens nederkant, så de kan inte hamna i varandra.
-    rows = legend_rows(wide.columns, width - 70 - 40, fs) if below else 0
+    # Legend. Plotly lägger posterna i liggande legend ofta på en rad var, så höjden räknas med
+    # värsta fallet (en rad per serie). Därför hamnar legender med många serier automatiskt till höger,
+    # där listan inte tar någon höjd. Källraden är förankrad vid figurens nederkant.
+    n_series = len(wide.columns)
+    mode = ui("chart_legend", LEGEND_AUTO)
+    below = mode == LEGEND_BELOW or (mode == LEGEND_AUTO and n_series <= LEGEND_MAX_BELOW)
+    rows = n_series if below else 0
     row_h = fs * 1.9 + 4
     top, plot_h = 110, ui("chart_height", CHART_PLOT_H)
     bottom = int(60 + row_h * rows + 40)
-    right = 40 if below else 230          # plats för legenden till höger
+    longest = max(len(str(c)) for c in wide.columns)
+    right = 40 if below else int(min(420, 60 + 0.6 * fs * longest))  # plats för legenden till höger
+    width = width + (right - 40)           # ritytan behåller samma bredd oavsett legendens läge
     legend_y = 45 / plot_h
     source_y = (bottom - 10) / plot_h      # källraden ligger alltid 10 px från figurens nederkant
     legend = (dict(orientation="h", x=0, y=-legend_y, xanchor="left", yanchor="top", font=dict(size=fs))
@@ -916,7 +909,7 @@ with st.sidebar:
     st.slider("Diagrambredd (px)", 500, 1400, CHART_WIDTH, 50, key="chart_width")
     st.slider("Diagramhöjd (px)", 250, 700, CHART_PLOT_H, 10, key="chart_height")
     st.slider("Textstorlek", 10, 20, CHART_FONT, 1, key="chart_font")
-    st.radio("Legend", [LEGEND_BELOW, LEGEND_RIGHT], key="chart_legend")
+    st.radio("Legend", [LEGEND_AUTO, LEGEND_BELOW, LEGEND_RIGHT], key="chart_legend")
 
 st.title("Statistik 📊")
 page = st.radio("Sida", list(PAGES), horizontal=True, label_visibility="collapsed")
