@@ -26,7 +26,9 @@ st.set_page_config(page_title="Statistik", page_icon="📊", layout="wide")
 
 # ───────────────────────── Konstanter ─────────────────────────
 TIMEOUT = 30
-CHART_WIDTH = 900  # alla diagram har samma bredd; sidan är bred men diagrammen sträcks inte ut
+CHART_WIDTH = 900  # standardvärden; kan ändras med reglagen i sidopanelen
+CHART_PLOT_H = 380
+CHART_FONT = 14
 MONTHS = ["jan", "feb", "mar", "apr", "maj", "jun", "jul", "aug", "sep", "okt", "nov", "dec"]
 PALETTE = ["rgb(8,48,107)", "rgb(204,0,0)", "rgb(0,128,0)", "rgb(255,165,0)",
            "#004B84", "#E87502", "rgb(128,0,128)", "rgb(0,128,128)"]
@@ -213,9 +215,16 @@ def show_fig(fig, df, key):
     download_buttons(fig, df, key)
 
 
-def line_chart(wide, title, source, source_url, subtitle=None, colors=None, width=CHART_WIDTH,
+def ui(name, default):
+    """Värde från reglagen i sidopanelen (utseende)."""
+    return st.session_state.get(name, default)
+
+
+def line_chart(wide, title, source, source_url, subtitle=None, colors=None, width=None,
                y_title=None, y_range=None, y_suffix=None, dashed=("Total", "Totalt"), key=None):
     """EN funktion för alla linjediagram. `wide`: index = period, kolumner = serier."""
+    width = width or ui("chart_width", CHART_WIDTH)
+    fs = ui("chart_font", CHART_FONT)
     wide = wide.dropna(how="all")
     periods = list(wide.index)
     labels = [pretty(p) for p in periods]
@@ -234,7 +243,7 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
     tickvals, ticktext = year_ticks(labels, periods)
     # Plats under ritytan: x-axel, legend (en rad ≈ 4 serier) och källa
     rows = math.ceil(len(wide.columns) / 4)
-    top, plot_h = 110, 380
+    top, plot_h = 110, ui("chart_height", CHART_PLOT_H)
     bottom = 60 + 26 * rows + 40
     legend_y = 45 / plot_h
     source_y = (45 + 26 * rows + 12) / plot_h
@@ -243,14 +252,14 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
         title=dict(text=f'{title}<br><span style="font-size:14px;color:#444;'
                         f'font-weight:normal">{subtitle}</span>',
                    font=dict(size=18), x=0.0, xanchor="left"),
-        width=width, height=top + plot_h + bottom, font=dict(size=14),
+        width=width, height=top + plot_h + bottom, font=dict(size=fs),
         plot_bgcolor="white", margin=dict(t=top, b=bottom, r=40, l=70),
         xaxis=dict(**axis, tickvals=tickvals, ticktext=ticktext, tickangle=0,
                    ticks="outside", ticklen=5, tickcolor="#646464"),
         yaxis=dict(**axis, gridcolor="lightgray", title=y_title, range=y_range,
                    ticksuffix=y_suffix),
         legend=dict(orientation="h", x=0, y=-legend_y, xanchor="left", yanchor="top",
-                    font=dict(size=13)),
+                    font=dict(size=fs)),
         annotations=[dict(xref="paper", yref="paper", x=0, y=-source_y, xanchor="left",
                           yanchor="top", showarrow=False, font=dict(size=12),
                           text=f'Källa: <a href="{source_url}">{source}</a>')])
@@ -846,6 +855,12 @@ PAGES = {
     "Eurostat": page_eurostat,
     "BP": page_bp,
 }
+
+with st.sidebar:
+    st.header("Utseende")
+    st.slider("Diagrambredd (px)", 500, 1400, CHART_WIDTH, 50, key="chart_width")
+    st.slider("Diagramhöjd (px)", 250, 700, CHART_PLOT_H, 10, key="chart_height")
+    st.slider("Textstorlek", 10, 20, CHART_FONT, 1, key="chart_font")
 
 st.title("Statistik 📊")
 page = st.radio("Sida", list(PAGES), horizontal=True, label_visibility="collapsed")
