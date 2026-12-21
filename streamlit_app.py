@@ -6,6 +6,7 @@ eurostat, xlsxwriter.  Kan tas bort: numpy, pyxlsb, groq, matplotlib, prettytabl
 import base64
 import hashlib
 import html
+import inspect
 import json
 import math
 import re
@@ -21,7 +22,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 from bs4 import BeautifulSoup
 
-st.set_page_config(page_title="Statistik", page_icon="📊", layout="wide")
+st.set_page_config(page_title="Statistik", page_icon="📊")  # centrerad sida, som i originalet
 
 # ───────────────────────── Konstanter ─────────────────────────
 TIMEOUT = 30
@@ -78,10 +79,11 @@ def px_fetch(url, selections, names=None):
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def px_meta(url):
-    """Vilka värden som finns per variabel i en PxWeb-tabell (GET)."""
+    """Variabler i en PxWeb-tabell: {variabelkod: [(värdekod, värdetext), ...]} (GET)."""
     r = requests.get(url, timeout=TIMEOUT)
     r.raise_for_status()
-    return {v["code"]: set(v["values"]) for v in json.loads(r.content.decode("utf-8-sig"))["variables"]}
+    js = json.loads(r.content.decode("utf-8-sig"))
+    return {v["code"]: list(zip(v["values"], v.get("valueTexts", v["values"]))) for v in js["variables"]}
 
 
 def px_filter(url, selections):
@@ -95,11 +97,24 @@ def px_filter(url, selections):
     for sel in selections:
         f = sel["selection"]
         if f["filter"] == "item" and sel["code"] in meta:
-            keep = [v for v in f["values"] if v in meta[sel["code"]]]
+            valid = {v for v, _ in meta[sel["code"]]}
+            keep = [v for v in f["values"] if v in valid]
             dropped += [v for v in f["values"] if v not in keep]
             sel = {**sel, "selection": {**f, "values": keep}}
         out.append(sel)
     return out, dropped
+
+
+def px_find(url, var, wanted):
+    """Hittar rätt värdekoder genom att matcha på värdetexten (regex) i stället för fasta koder.
+    wanted = {etikett: regex}; returnerar ({kod: tabellens egen text}, alla (kod, text))."""
+    values = px_meta(url)[var]
+    found = {}
+    for pattern in wanted.values():
+        hit = next(((v, t) for v, t in values if re.search(pattern, t)), None)
+        if hit:
+            found[hit[0]] = hit[1]
+    return found, values
 
 
 @st.cache_data(ttl=24 * 3600, show_spinner="Hämtar data från Eurostat …")
@@ -177,9 +192,23 @@ def download_buttons(fig, df, key):
                        mime=XLSX_MIME, key=f"dl_xls_{key}")
 
 
+try:  # nyare Streamlit: width="content"; äldre: use_container_width=False
+    _HAS_WIDTH = "width" in inspect.signature(st.plotly_chart).parameters
+except (TypeError, ValueError):
+    _HAS_WIDTH = False
+
+
+def plot(fig, key):
+    """Visa figuren i sin egen bredd (fig.layout.width) i stället för att sträcka ut den."""
+    if _HAS_WIDTH:
+        st.plotly_chart(fig, config=PLOT_CONFIG, width="content", key=f"plot_{key}")
+    else:
+        st.plotly_chart(fig, config=PLOT_CONFIG, use_container_width=False, key=f"plot_{key}")
+
+
 def show_fig(fig, df, key):
     """Visa en figur och erbjud nedladdning av figur och data."""
-    st.plotly_chart(fig, config=PLOT_CONFIG, key=f"plot_{key}")
+    plot(fig, key)
     download_buttons(fig, df, key)
 
 
@@ -340,8 +369,8 @@ def bestand_detalj(raw, src):
                            marker=dict(colors=[HUS_COLOR[h] for h, _ in cols], line=dict(color="white", width=2)),
                            hole=0.3))
     pie.update_layout(title=f"Andel lägenheter efter hustyp och upplåtelseform, år {last}",
-                      template="plotly_white")
-    st.plotly_chart(pie, key="bestand_pie")
+                      template="plotly_white", width=600, height=500)
+    plot(pie, "bestand_pie")
 
 
 def page_bestand():
@@ -643,18 +672,27 @@ def ki_foretag(fragor, serie):
                     names=("Grupp", "Fraga", "Serie", "Tid"))
 
 
+KI_WANTED = {  # regex mot KI:s egna värdetexter; ordningen styr färgerna
+    "bygg": r"^Bygg(verksamhet|industri).*41-43", "hus": r"\(SNI 41\)$",
+    "anlaggning": r"\(SNI 42\)$", "special": r"\(SNI 43\)$", "totalt": r"^Totala näringslivet"}
+
+
 def ki_konfidens():
     url = KI_API + "indikatorer/Indikatorm.px"
-    sel, dropped = px_filter(url, [px("Indikator", list(KI_GROUPS))])
-    if dropped:
-        st.caption("Dessa serier finns inte längre i KI:s databas och visas inte: " + ", ".join(dropped))
-    raw = px_fetch(url, sel, names=("Indikator", "Tid"))
-    w = ki_series(raw, "Indikator", KI_GROUPS)
+    found, values = px_find(url, "Indikator", KI_WANTED)
+    if not found:
+        st.error("Hittade inga av de efterfrågade serierna i KI:s tabell. Tillgängliga serier:")
+        st.dataframe(pd.DataFrame(values, columns=["Kod", "Namn"]))
+        return
+    missing = len(KI_WANTED) - len(found)
+    if missing:
+        st.caption(f"{missing} av {len(KI_WANTED)} efterfrågade serier hittades inte och visas inte.")
+    raw = px_fetch(url, [px("Indikator", list(found))], names=("Indikator", "Tid"))
+    w = ki_series(raw, "Indikator", found)
     line_chart(w, "Konfidensindikatorn", KI_SRC, KI_WEB + "indikatorer/Indikatorm.px/",
                subtitle="Index medelvärde = 100", colors=KI_COLORS, width=700,
                y_range=auto_range(w, index=True))
-    metrics(w, ["Byggindustri (SNI 41-43)", "Husbyggande (SNI 41)",
-                "Anläggningsverksamhet (SNI 42)"], pct=False)
+    metrics(w, list(w.columns)[1:4], pct=False)  # delbranscherna (hus, anläggning, special)
 
 
 def ki_byggandet():
@@ -811,3 +849,7 @@ try:
     PAGES[page]()
 except requests.RequestException as e:
     st.error(f"Kunde inte hämta data just nu: {e}")
+    resp = getattr(e, "response", None)
+    if resp is not None:
+        st.caption("Serverns svar (kan visa vad som är fel i anropet):")
+        st.code(resp.text[:600] or "(tomt svar)")
