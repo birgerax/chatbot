@@ -542,7 +542,7 @@ def page_invest():
          .rename(columns=types).tail(61))
     line_chart(w, "Investeringar inom bygg och anläggning", "SCB",
                SCB_DB + f"NR__NR0103__NR0103B/{table}/", width=700, y_range=auto_range(w),
-               subtitle=f"Mnkr, säsongsrensade {basis.split()[0].lower()[:-1] + 'a'} priser, "
+               subtitle=f"Mnkr, säsongsrensade {basis.lower()}, "
                         f"senaste utfall: {pretty(w.index[-1])}")
     metrics(w, decimals=0)
 
@@ -603,7 +603,7 @@ def page_bp():
     # Årssummor av kvartal är bara jämförbara för hela år – markera ofullständiga med *
     short = set(n_new[n_new < 4].index) | set(n_reb[n_reb < 4].index)
     t.index = [y + "*" if y in short else y for y in t.index]
-    table = t.T.round(0).astype("Int64")
+    table = t.T.rename_axis(None).round(0).astype("Int64")
     st.dataframe(table)
     if short:
         st.caption("* Ofullständigt år (färre än fyra kvartal): årssumman är inte jämförbar med övriga år.")
