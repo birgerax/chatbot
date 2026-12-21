@@ -299,9 +299,6 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
                                  font=dict(size=fs)))
     axis = dict(showline=True, linewidth=1, linecolor="black", mirror=True)
     fig.update_layout(
-        title=dict(text=f'{title}<br><span style="font-size:14px;color:#444;'
-                        f'font-weight:normal">{subtitle}</span>',
-                   font=dict(size=18), x=ui("chart_title_x", CHART_TITLE_X) / width, xanchor="left"),  # px från figurens vänsterkant
         width=width, height=top + plot_h + bottom, font=dict(size=fs),
         plot_bgcolor="white", margin=dict(t=top, b=bottom, r=right, l=left),
         xaxis=dict(**axis, **xticks, tickangle=0,
@@ -309,9 +306,16 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
         yaxis=dict(**axis, gridcolor="lightgray", title=y_title, range=y_range,
                    ticksuffix=y_suffix),
         legend=legend,
-        annotations=[dict(xref="paper", yref="paper", x=0, y=-source_y, xanchor="left",
-                          yanchor="bottom", showarrow=False, font=dict(size=12),
-                          text=f'Källa: <a href="{source_url}">{source}</a>')])
+        annotations=[
+            # Rubrik + underrubrik som textruta: samma mekanism som källraden (x=0 = ritytans vänsterkant),
+            # förskjuten i pixlar med xshift så att läget går att ställa in exakt.
+            dict(xref="paper", yref="paper", x=0, xshift=ui("chart_title_x", CHART_TITLE_X) - left,
+                 y=1 + 24 / plot_h, xanchor="left", yanchor="bottom", align="left", showarrow=False,
+                 font=dict(size=18),
+                 text=f'{title}<br><span style="font-size:14px;color:#444">{subtitle}</span>'),
+            dict(xref="paper", yref="paper", x=0, y=-source_y, xanchor="left",
+                 yanchor="bottom", showarrow=False, font=dict(size=12),
+                 text=f'Källa: <a href="{source_url}">{source}</a>')])
     show_fig(fig, wide.rename_axis("Period").reset_index(), key)
     return fig
 
