@@ -29,6 +29,7 @@ TIMEOUT = 30
 CHART_WIDTH = 900  # standardvärden; kan ändras med reglagen i sidopanelen
 CHART_PLOT_H = 380
 CHART_FONT = 14
+LEGEND_BELOW, LEGEND_RIGHT = "Under diagrammet", "Till höger"
 MONTHS = ["jan", "feb", "mar", "apr", "maj", "jun", "jul", "aug", "sep", "okt", "nov", "dec"]
 PALETTE = ["rgb(8,48,107)", "rgb(204,0,0)", "rgb(0,128,0)", "rgb(255,165,0)",
            "#004B84", "#E87502", "rgb(128,0,128)", "rgb(0,128,128)"]
@@ -242,24 +243,28 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
 
     tickvals, ticktext = year_ticks(labels, periods)
     # Plats under ritytan: x-axel, legend (en rad ≈ 4 serier) och källa
-    rows = math.ceil(len(wide.columns) / 4)
+    below = ui("chart_legend", LEGEND_BELOW) == LEGEND_BELOW
+    rows = math.ceil(len(wide.columns) / 4) if below else 0
     top, plot_h = 110, ui("chart_height", CHART_PLOT_H)
     bottom = 60 + 26 * rows + 40
+    right = 40 if below else 230          # plats för legenden till höger
     legend_y = 45 / plot_h
     source_y = (45 + 26 * rows + 12) / plot_h
+    legend = (dict(orientation="h", x=0, y=-legend_y, xanchor="left", yanchor="top", font=dict(size=fs))
+              if below else dict(orientation="v", x=1.02, y=1, xanchor="left", yanchor="top",
+                                 font=dict(size=fs)))
     axis = dict(showline=True, linewidth=1, linecolor="black", mirror=True)
     fig.update_layout(
         title=dict(text=f'{title}<br><span style="font-size:14px;color:#444;'
                         f'font-weight:normal">{subtitle}</span>',
                    font=dict(size=18), x=0.0, xanchor="left"),
         width=width, height=top + plot_h + bottom, font=dict(size=fs),
-        plot_bgcolor="white", margin=dict(t=top, b=bottom, r=40, l=70),
+        plot_bgcolor="white", margin=dict(t=top, b=bottom, r=right, l=70),
         xaxis=dict(**axis, tickvals=tickvals, ticktext=ticktext, tickangle=0,
                    ticks="outside", ticklen=5, tickcolor="#646464"),
         yaxis=dict(**axis, gridcolor="lightgray", title=y_title, range=y_range,
                    ticksuffix=y_suffix),
-        legend=dict(orientation="h", x=0, y=-legend_y, xanchor="left", yanchor="top",
-                    font=dict(size=fs)),
+        legend=legend,
         annotations=[dict(xref="paper", yref="paper", x=0, y=-source_y, xanchor="left",
                           yanchor="top", showarrow=False, font=dict(size=12),
                           text=f'Källa: <a href="{source_url}">{source}</a>')])
@@ -861,6 +866,7 @@ with st.sidebar:
     st.slider("Diagrambredd (px)", 500, 1400, CHART_WIDTH, 50, key="chart_width")
     st.slider("Diagramhöjd (px)", 250, 700, CHART_PLOT_H, 10, key="chart_height")
     st.slider("Textstorlek", 10, 20, CHART_FONT, 1, key="chart_font")
+    st.radio("Legend", [LEGEND_BELOW, LEGEND_RIGHT], key="chart_legend")
 
 st.title("Statistik 📊")
 page = st.radio("Sida", list(PAGES), horizontal=True, label_visibility="collapsed")
