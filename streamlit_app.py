@@ -61,14 +61,22 @@ def px(code, values=None, filter=None):
     return {"code": code, "selection": sel}
 
 
+def _px_post(url, selections):
+    return requests.post(url, json={"query": selections, "response": {"format": "json"}}, timeout=TIMEOUT)
+
+
 @st.cache_data(ttl=6 * 3600, show_spinner="Hämtar data …")
 def _px_download(url, selections, names=None):
     """Hämtar en PxWeb-tabell som DataFrame i långt format.
     Dimensionerna blir kolumner (byt namn med `names`), mätvärdet heter 'value'
     om tabellen har ett enda innehållsmått. '..' blir NaN."""
-    body = {"query": selections, "response": {"format": "json"}}
-    r = requests.post(url, json=body, timeout=TIMEOUT)
-    r.raise_for_status()
+    r = _px_post(url, selections)
+    if r.status_code == 400:  # ofta: tabellen har fått en obligatorisk variabel som anropet saknar
+        completed = px_complete(url, selections)
+        if completed != selections:
+            r = _px_post(url, completed)
+    if not r.ok:  # ta med serverns eget felmeddelande (SCB/KI förklarar ofta vad som saknas)
+        raise requests.HTTPError(f"{r.status_code} {r.reason} – {r.text.strip()[:200]}", response=r)
     js = json.loads(r.content.decode("utf-8-sig"))
     cols = js["columns"]
     dims = [c["code"] for c in cols if c["type"] != "c"]
@@ -136,6 +144,25 @@ def px_meta(url):
     r.raise_for_status()
     js = json.loads(r.content.decode("utf-8-sig"))
     return {v["code"]: list(zip(v["values"], v.get("valueTexts", v["values"]))) for v in js["variables"]}
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def px_required(url):
+    """Variabler som MÅSTE anges i anropet (de som inte får elimineras)."""
+    r = requests.get(url, timeout=TIMEOUT)
+    r.raise_for_status()
+    js = json.loads(r.content.decode("utf-8-sig"))
+    return [v["code"] for v in js["variables"] if not v.get("elimination", False)]
+
+
+def px_complete(url, selections):
+    """Lägger till obligatoriska variabler som saknas i anropet (med alla värden)."""
+    try:
+        required = px_required(url)
+    except (requests.RequestException, KeyError, ValueError, TypeError):
+        return selections
+    have = {sel["code"] for sel in selections}
+    return list(selections) + [px(code) for code in required if code not in have]
 
 
 def px_filter(url, selections):
@@ -307,10 +334,47 @@ def plot(fig, key):
         st.plotly_chart(fig, config=PLOT_CONFIG, use_container_width=False, key=f"plot_{key}")
 
 
-def show_fig(fig, df, key):
+def show_fig(fig, df, key, note=None):
     """Visa en figur och erbjud nedladdning av figur och data."""
     plot(fig, key)
+    if note:
+        st.caption(f"ℹ️ {note}")
     download_buttons(fig, df, key)
+
+
+# Förklaringar som visas under diagrammen. Första träffen (regex mot "titel underrubrik") gäller,
+# så specifika mönster står före allmänna. Texterna beskriver vad siffrorna är; se källan för exakta definitioner.
+DEFINITIONS = [
+    (r"rullande årstal", "Rullande årstal = summan av de fyra senaste kvartalen, beräknad på de ej uppräknade kvartalsvärdena."),
+    (r"(Påbörjade|Färdigställda) bostäder per kvartal", "Antal lägenheter i nybyggda hus per kvartal, ej uppräknat för bortfall. "
+        "Ombyggnad ingår inte. Uppräknade värden publiceras separat av SCB."),
+    (r"per år och upplåtelseform", "Färdigställda lägenheter per år efter upplåtelseform (hyresrätt, bostadsrätt, äganderätt)."),
+    (r"färdigställda bostäder per år", "Antal färdigställda lägenheter per år (SCB). Andelen beräknas på summan av flerbostadshus och småhus."),
+    (r"Nettoförändring", "Nettoförändring av antalet lägenheter genom ombyggnad av flerbostadshus per kvartal (tillkommande minus försvinnande lägenheter)."),
+    (r"lägenheter efter upplåtelseform", "Lägenhetsbeståndet efter upplåtelseform (SCB). Andelarna beräknas på summan av hyresrätt, bostadsrätt och äganderätt; lägenheter med uppgift saknas ingår inte."),
+    (r"lägenheter efter hustyp", "Lägenhetsbeståndet efter hustyp (SCB). Andelarna beräknas på samtliga lägenheter, inklusive de där upplåtelseform saknas."),
+    (r"Andel personer efter", "Antal personer per boendeform i procent av totalen för alla boendeformer (SCB, beräknat i appen)."),
+    (r"Andel hushåll efter", "Andel hushåll per boendeform. Tabellen anger redan andelar; hustyp är summor av delposterna (SCB)."),
+    (r"byggnadsmaterial", "Prisutveckling per byggnadsmaterial för flerbostadshus (SCB). Basperiod enligt underrubriken."),
+    (r"Byggkostnadsindex för", "Byggkostnadsindex (BKI) för bostäder, SCB. Basperiod enligt underrubriken; årlig förändring beräknas mot samma månad året innan."),
+    (r"Investeringar inom bygg", "Bruttoinvesteringar i fast kapital enligt nationalräkenskaperna (SCB), Mnkr, säsongsrensade. Prisbasen (fasta eller löpande priser) anges i underrubriken."),
+    (r"Konfidensindikatorn", "Konfidensindikatorerna är standardiserade till medelvärde 100 och standardavvikelse 10 (KI). Branschredovisningen i KI:s databas ändrades i november 2026."),
+    (r"Främsta hinder", "Andel av företagen som anger respektive faktor som främsta hinder (KI:s företagsbarometer, ej säsongsrensat)."),
+    (r"Hushållets ekonomi", "Hushållens bedömning enligt KI:s hushållsbarometer, nettotal, säsongsrensat."),
+    (r"säsongsrensat", "KI:s företagsbarometer för byggverksamhet, nettotal, säsongsrensat."),
+    (r"Kvm beviljade bygglov", "Årlig procentuell förändring av golvytan i beviljade bygglov för bostäder, ej säsongsrensat (Eurostat)."),
+    (r"Bostadsprisindex", "Eurostats bostadsprisindex, totalt. Basår enligt underrubriken."),
+    (r"Byggkostnadsindex, nya bostadshus", "Eurostats byggkostnadsindex för nya bostadshus. Basår eller förändring enligt underrubriken."),
+    (r"boendeutgifter över 40", "Andel av befolkningen i hushåll där boendeutgifterna överstiger 40 % av disponibel inkomst (Eurostat, årsdata)."),
+    (r"Boendekostnadens andel", "Boendekostnadernas andel av hushållens disponibla inkomst (Eurostat, årsdata)."),
+    (r"trångbodda", "Andel av befolkningen som bor i trångbodda hushåll enligt Eurostats definition (årsdata)."),
+    (r"av BNP", "Bruttoinvesteringar i procent av BNP (Eurostat, årsdata)."),
+    (r"produktionspris per lägenhetsarea", "Index där första gemensamma år = 100. KPI avser fastställda årsmedeltal (basår 1980) och uppdateras inte efter 2025."),
+]
+
+
+def definition_for(text):
+    return next((d for pat, d in DEFINITIONS if re.search(pat, text, re.IGNORECASE)), None)
 
 
 def ui(name, default):
@@ -319,7 +383,7 @@ def ui(name, default):
 
 
 def line_chart(wide, title, source, source_url, subtitle=None, colors=None, width=None,
-               y_title=None, y_range=None, y_suffix=None, dashed=("Total", "Totalt"), key=None):
+               y_title=None, y_range=None, y_suffix=None, dashed=("Total", "Totalt"), key=None, note=None):
     """EN funktion för alla linjediagram. `wide`: index = period, kolumner = serier."""
     width = width or ui("chart_width", CHART_WIDTH)
     fs = ui("chart_font", CHART_FONT)
@@ -376,7 +440,8 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
             dict(xref="paper", yref="paper", x=0, y=-source_y, xanchor="left",
                  yanchor="bottom", showarrow=False, font=dict(size=12),
                  text=f'Källa: <a href="{source_url}">{source}</a>')])
-    show_fig(fig, wide.rename_axis("Period").reset_index(), key)
+    show_fig(fig, wide.rename_axis("Period").reset_index(), key,
+             note=note or definition_for(f"{title} {subtitle}"))
     return fig
 
 
@@ -918,10 +983,14 @@ def page_bp():
                   px("ContentsCode", list(codes)), px("Tid")],
                  names=("Region", "BruttoNetto", "Tid"))
     prices = p.set_index("Tid")[list(codes)].rename(columns=codes).sort_index().loc["2000":]
-    kpi_url, kpi_sel = kpi_query()
-    kpi = (px_fetch(kpi_url, kpi_sel, names=("Tid",))
-           .set_index("Tid")["value"].rename("KPI").sort_index().loc["2000":])
-    both = prices.join(kpi, how="left")
+    try:
+        kpi_url, kpi_sel = kpi_query()
+        kpi = (px_fetch(kpi_url, kpi_sel, names=("Tid",))
+               .set_index("Tid")["value"].rename("KPI").sort_index().loc["2000":])
+    except requests.RequestException as e:  # KPI ska inte stoppa resten av sidan (tabell 3.3 behöver den inte)
+        st.warning(f"KPI kunde inte hämtas, så indexdiagrammet visar bara produktionspriserna. ({e})")
+        kpi = pd.Series(dtype=float, name="KPI")
+    both = prices.join(kpi, how="left") if not kpi.empty else prices
     idx = both / both.dropna().iloc[0] * 100  # gemensam basperiod för alla serier
     idx.index.name = "År"
     line_chart(idx, "Index för produktionspris per lägenhetsarea, nybyggda flerbostadshus",
@@ -962,6 +1031,90 @@ def page_bp():
         st.caption("* Ofullständigt år (färre än fyra kvartal): årssumman är inte jämförbar med övriga år.")
     st.download_button("📥 Hämta tabell", to_excel(table.rename_axis("").reset_index()),
                        file_name="tabell_3_3.xlsx", mime=XLSX_MIME, key="dl_bp_tabell")
+
+
+# ───────────────────────── Sida: Översikt (nyckeltal) ─────────────────────────
+def _plus(x, d=1, unit=" %"):
+    return f"{'+' if x > 0 else ''}{sv(x, d)}{unit}"
+
+
+def _nybyggnad(code):
+    raw = px_fetch(SCB_API + "BO/BO0101/BO0101C/LagenhetNyKv16",
+                   [px("Region", ["00"], "vs:RegionRiket99"), px("Hustyp", ["FLERBO", "SMÅHUS"]),
+                    px("ContentsCode", [code])], names=("Region", "Hustyp", "Tid"))
+    q = raw.pivot(index="Tid", columns="Hustyp", values="value").sum(axis=1, min_count=2)
+    r = q.rolling(4).sum().dropna()
+    return dict(value=sv(r.iloc[-1], 0), delta=_plus((r.iloc[-1] / r.iloc[-5] - 1) * 100),
+                period=f"senaste fyra kvartalen t.o.m. {pretty(r.index[-1])}", source="SCB",
+                help="Summa av de fyra senaste kvartalen (lägenheter i nybyggda hus, ej uppräknat). "
+                     "Förändringen avser samma period året innan.")
+
+
+def _card_bki():
+    raw = px_fetch(SCB_API + "PR/PR0502/PR0502A/FPIBOM2015", [px("Kostnadsslag", ["TOTAL"])],
+                   names=("Typ", "Kostnad", "Tid"))
+    s_ = raw[(raw["Typ"] == "FLERBO") & (raw["Kostnad"] == "TOTAL")].set_index("Tid")["value"].sort_index().dropna()
+    idx = s_ / s_.loc["2021M01"] * 100
+    return dict(value=sv(idx.iloc[-1], 1), delta=_plus((s_.iloc[-1] / s_.iloc[-13] - 1) * 100),
+                period=f"{pretty(s_.index[-1])}, index jan 2021 = 100", source="SCB",
+                help="Byggkostnadsindex för flerbostadshus exkl. löneglidning och moms. "
+                     "Förändringen avser samma månad året innan.")
+
+
+def _card_invest():
+    raw = px_fetch(SCB_API + "NR/NR0103/NR0103B/NR0103ENS2010T17Kv",
+                   [px("Typ", ["111"]), px("ContentsCode", ["0000000H"]), px("Tid")], names=("Typ", "Tid"))
+    s_ = raw.set_index("Tid")["value"].sort_index().dropna()
+    return dict(value=sv(s_.iloc[-1], 0), delta=_plus((s_.iloc[-1] / s_.iloc[-5] - 1) * 100),
+                period=f"{pretty(s_.index[-1])}, Mnkr, säsongsrensade fasta priser", source="SCB",
+                help="Bostadsinvesteringar. Förändringen avser samma kvartal året innan.")
+
+
+def _card_ki():
+    url = KI_API + "indikatorer/Indikatorm.px"
+    found, _ = px_find(url, "Indikator", {"hus": KI_WANTED["hus"]})
+    if not found:
+        raise ValueError("serien hittades inte")
+    code = next(iter(found))
+    raw = px_fetch(url, [px("Indikator", [code])], names=("Indikator", "Tid"))
+    s_ = raw.set_index("Tid")["value"].sort_index().dropna()
+    return dict(value=sv(s_.iloc[-1], 1), delta=_plus(s_.iloc[-1] - s_.iloc[-13], 1, " p"),
+                period=f"{pretty(s_.index[-1])}, medelvärde = 100", source="Konjunkturinstitutet",
+                help=f"{found[code]}. Förändringen avser indexpoäng mot samma månad året innan.")
+
+
+def _card_bostadspris():
+    f = next(c for c in EUROSTAT_CHARTS if c["code"] == "prc_hpi_q")["filters"]
+    s_ = eurostat_wide("prc_hpi_q", f)["SE"].dropna()
+    return dict(value=sv(s_.iloc[-1], 1), delta=_plus((s_.iloc[-1] / s_.iloc[-5] - 1) * 100),
+                period=f"{pretty(s_.index[-1])}, index 2015 = 100", source="Eurostat",
+                help="Bostadsprisindex för Sverige. Förändringen avser samma kvartal året innan.")
+
+
+def page_oversikt():
+    st.subheader("Senaste utfall", divider=True)
+    cards = [("Påbörjade bostäder", lambda: _nybyggnad("BO0101A4")),
+             ("Färdigställda bostäder", lambda: _nybyggnad("BO0101A3")),
+             ("Byggkostnadsindex, flerbostadshus", _card_bki),
+             ("Bostadsinvesteringar", _card_invest),
+             ("Konfidensindikatorn, husbyggande", _card_ki),
+             ("Bostadsprisindex, Sverige", _card_bostadspris)]
+    cols = st.columns(3)
+    for i, (label, fn) in enumerate(cards):
+        col = cols[i % 3]
+        with col:
+            try:
+                r = fn()
+            except Exception as e:  # ett kort som inte kan hämtas ska inte stoppa de andra
+                st.metric(label, "–", help=f"Kunde inte hämtas: {str(e)[:200]}")
+                st.caption("Kunde inte hämtas just nu")
+                continue
+            st.metric(label, r["value"], r["delta"], delta_color="off", help=r["help"])
+            st.caption(f"{r['period']} · {r['source']}")
+        if i % 3 == 2:
+            cols = st.columns(3)
+    st.caption("Förändringen avser samma period året innan (konfidensindikatorn: indexpoäng). "
+               "Pilen är avsiktligt neutral: en ökning är inte i sig bra eller dålig.")
 
 
 # ───────────────────────── Sida: Datakontroll ─────────────────────────
@@ -1117,6 +1270,7 @@ def page_kontroll():
 # Obs: st.tabs kör koden i ALLA flikar vid varje interaktion. Med en radioknapp
 # körs bara vald sida, vilket gör appen betydligt snabbare.
 PAGES = {
+    "Översikt": page_oversikt,
     "Datum": page_dates,
     "Bostadsbestånd": page_bestand,
     "Hushållens boende": page_boende,
