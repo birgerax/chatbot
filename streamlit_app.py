@@ -897,6 +897,15 @@ def to_year(q):
     return q.groupby(y).sum(min_count=1), q.groupby(y).size()
 
 
+def kpi_query():
+    """KPI-årsmedeltal (basår 1980). Tabellen uppdateras inte efter 2025 (SCB bytte basår till 2020 från 2026).
+    "Alla perioder" gav 400 Bad Request, så åren listas uttryckligen, som i originalet, och filtreras
+    mot de år tabellen faktiskt innehåller."""
+    url = SCB_API + "PR/PR0101/PR0101L/KPIFastAmed"
+    sel, _ = px_filter(url, [px("Tid", [str(y) for y in range(2000, 2031)])])
+    return url, sel
+
+
 def page_bp():
     st.header("BP-underlag")
     scb = lambda t: SCB_DB + t
@@ -909,7 +918,8 @@ def page_bp():
                   px("ContentsCode", list(codes)), px("Tid")],
                  names=("Region", "BruttoNetto", "Tid"))
     prices = p.set_index("Tid")[list(codes)].rename(columns=codes).sort_index().loc["2000":]
-    kpi = (px_fetch(SCB_API + "PR/PR0101/PR0101L/KPIFastAmed", [px("Tid")], names=("Tid",))
+    kpi_url, kpi_sel = kpi_query()
+    kpi = (px_fetch(kpi_url, kpi_sel, names=("Tid",))
            .set_index("Tid")["value"].rename("KPI").sort_index().loc["2000":])
     both = prices.join(kpi, how="left")
     idx = both / both.dropna().iloc[0] * 100  # gemensam basperiod för alla serier
@@ -1050,8 +1060,8 @@ def build_checks():
                      [px("Region", ["00"]), px("BruttoNetto", ["2"]),
                       px("ContentsCode", ["000003I4", "000003I2", "000003I6"]), px("Tid")],
                      ("Region", "BruttoNetto", "Tid"))),
-        ("SCB", "KPI, fastställda årsmedeltal (KPIFastAmed)", px_check(SCB_API + "PR/PR0101/PR0101L/KPIFastAmed",
-            [px("Tid")], ("Tid",))),
+        ("SCB", "KPI, fastställda årsmedeltal (KPIFastAmed; uppdateras ej efter 2025)",
+            lambda: check_px(*kpi_query(), ("Tid",))),
         ("SCB", "Folkmängd (BefUtvKon1749)", px_check(SCB_API + "BE/BE0101/BE0101G/BefUtvKon1749",
             [px("Kon", ["1+2"]), px("ContentsCode", ["000000LV"])], ("Kon", "Tid"))),
         ("KI", "Konfidensindikatorn (matchning på namn)", check_ki_indikator),
