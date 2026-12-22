@@ -10,9 +10,11 @@ import inspect
 import json
 import math
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from io import BytesIO
+from pathlib import Path
 
 import eurostat
 import pandas as pd
@@ -30,7 +32,7 @@ CHART_WIDTH = 650  # standardvärden; kan ändras med reglagen i sidopanelen
 CHART_PLOT_H = 300
 CHART_FONT = 12
 CHART_TITLE_X = 60  # rubrikens avstånd från vänsterkanten (ritytan börjar på 70 px)
-CHART_TITLE_GAP = 18  # avstånd i px mellan rubrikblockets nederkant och ritytan
+CHART_TITLE_GAP = 16  # avstånd i px mellan rubrikblockets nederkant och ritytan
 LEGEND_AUTO, LEGEND_BELOW, LEGEND_RIGHT = "Automatiskt", "Under diagrammet", "Till höger"
 LEGEND_MAX_BELOW = 3  # automatiskt läge: legend under diagrammet endast för så här få serier
 MONTHS = ["jan", "feb", "mar", "apr", "maj", "jun", "jul", "aug", "sep", "okt", "nov", "dec"]
@@ -60,7 +62,7 @@ def px(code, values=None, filter=None):
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner="Hämtar data …")
-def px_fetch(url, selections, names=None):
+def _px_download(url, selections, names=None):
     """Hämtar en PxWeb-tabell som DataFrame i långt format.
     Dimensionerna blir kolumner (byt namn med `names`), mätvärdet heter 'value'
     om tabellen har ett enda innehållsmått. '..' blir NaN."""
@@ -81,6 +83,49 @@ def px_fetch(url, selections, names=None):
         df = df.rename(columns={contents[0]: "value"})
     elif contents:
         df["value"] = df[contents[0]]  # första måttet, som values[0] i originalet
+    return df
+
+
+# ── Reservdata: den senast lyckade hämtningen sparas på disk och används om källan inte svarar.
+SNAP_DIR = Path("data_cache")  # lägg data_cache/ i .gitignore
+
+
+def _snap_file(kind, *key):
+    h = hashlib.md5(json.dumps(key, sort_keys=True, default=str).encode()).hexdigest()[:16]
+    return SNAP_DIR / f"{kind}_{h}.pkl"
+
+
+def snapshot_save(path, df):
+    try:
+        if not path.exists() or time.time() - path.stat().st_mtime > 3600:  # högst en gång per timme
+            SNAP_DIR.mkdir(exist_ok=True)
+            df.to_pickle(path)
+    except OSError:
+        pass
+
+
+def snapshot_load(path, label, error):
+    """Läser sparad kopia (om någon finns) och noterar att sidan visar gammal data."""
+    try:
+        df = pd.read_pickle(path)
+        saved = path.stat().st_mtime
+    except Exception:
+        return None
+    st.session_state.setdefault("stale", {})[label] = (saved, str(error)[:150])
+    return df
+
+
+def px_fetch(url, selections, names=None):
+    """Hämtar en PxWeb-tabell (cachad). Svarar källan inte används den senast sparade kopian."""
+    path = _snap_file("px", url, selections, names)
+    try:
+        df = _px_download(url, selections, names)
+    except requests.RequestException as e:
+        old = snapshot_load(path, url.rstrip("/").split("/")[-1], e)
+        if old is None:
+            raise
+        return old
+    snapshot_save(path, df)
     return df
 
 
@@ -125,7 +170,7 @@ def px_find(url, var, wanted):
 
 
 @st.cache_data(ttl=24 * 3600, show_spinner="Hämtar data från Eurostat …")
-def eurostat_wide(code, filters, geos=("SE", "EU27_2020", "DK", "NO", "FI")):
+def _eurostat_download(code, filters, geos=("SE", "EU27_2020", "DK", "NO", "FI")):
     """Eurostat-tabell → DataFrame med perioder som index och länder som kolumner."""
     df = eurostat.get_data_df(code, filter_pars=filters)
     geo_col = next(c for c in df.columns if str(c).startswith("geo"))
@@ -137,6 +182,20 @@ def eurostat_wide(code, filters, geos=("SE", "EU27_2020", "DK", "NO", "FI")):
     wide = wide.rename(columns={"EU27_2020": "EU"})
     order = [g for g in ("SE", "EU", "DK", "NO", "FI") if g in wide.columns]
     return wide[order].dropna(how="all")
+
+
+def eurostat_wide(code, filters):
+    """Eurostat-tabell (cachad) med reservdata om Eurostat inte svarar."""
+    path = _snap_file("eu", code, filters)
+    try:
+        wide = _eurostat_download(code, filters)
+    except Exception as e:  # eurostat-paketet kastar många olika fel
+        old = snapshot_load(path, code, e)
+        if old is None:
+            raise
+        return old
+    snapshot_save(path, wide)
+    return wide
 
 
 # ───────────────────────── Beräkningar ─────────────────────────
@@ -895,6 +954,155 @@ def page_bp():
                        file_name="tabell_3_3.xlsx", mime=XLSX_MIME, key="dl_bp_tabell")
 
 
+# ───────────────────────── Sida: Datakontroll ─────────────────────────
+def _latest(df, col="Tid"):
+    s = df.dropna(subset=["value"])[col] if col in df and "value" in df else []
+    return str(max(s)) if len(s) else None
+
+
+def check_px(url, selections, names, expect=None):
+    """Samma anrop som sidan gör. Vid fel visas vilka efterfrågade värden som inte längre finns."""
+    try:
+        df = _px_download(url, selections, names)
+    except Exception as e:
+        _, dropped = px_filter(url, selections)
+        raise RuntimeError(f"{e}" + (f" – saknade värden: {', '.join(dropped)}" if dropped else ""))
+    if df.empty:
+        raise ValueError("Tomt svar")
+    issues = []
+    for col, vals in (expect or {}).items():
+        missing = sorted(set(vals) - set(df[col].unique()))
+        if missing:
+            issues.append(f"saknas i {col}: {', '.join(missing)}")
+    return dict(rows=len(df), latest=_latest(df), issues=issues)
+
+
+def check_ki_indikator():
+    url = KI_API + "indikatorer/Indikatorm.px"
+    found, values = px_find(url, "Indikator", KI_WANTED)
+    if not found:
+        raise ValueError("inga av de efterfrågade serierna hittades via namn")
+    df = _px_download(url, [px("Indikator", list(found))], ("Indikator", "Tid"))
+    miss = len(KI_WANTED) - len(found)
+    return dict(rows=len(df), latest=_latest(df),
+                issues=[f"{miss} av {len(KI_WANTED)} serier hittades inte via namn"] if miss else [])
+
+
+def check_ki_foretag(fragor, serie, grupper):
+    df = _px_download(KI_API + "ftgmanad/Barboam.px", [px("Fråga", fragor), px("Serie", [serie])],
+                      ("Grupp", "Fraga", "Serie", "Tid"))
+    issues = []
+    for col, want, label in (("Grupp", grupper, "grupper"), ("Fraga", fragor, "frågor")):
+        miss = sorted(set(want) - set(df[col].unique()))
+        if miss:
+            issues.append(f"saknade {label}: {', '.join(miss)}")
+    return dict(rows=len(df), latest=_latest(df), issues=issues)
+
+
+def check_eurostat(c):
+    wide = _eurostat_download(c["code"], c["filters"]).loc[c["start"]:].dropna(how="all")
+    if wide.empty:
+        raise ValueError("inga rader efter startperioden")
+    miss = [g_ for g_ in ("SE", "EU", "DK", "NO", "FI") if g_ not in wide.columns or wide[g_].isna().all()]
+    return dict(rows=len(wide), latest=str(wide.index.max()),
+                issues=[f"saknar data för: {', '.join(miss)}"] if miss else [])
+
+
+def build_checks():
+    reg = px("Region", ["00"], "vs:RegionRiket99")
+    boende = ["SMAG", "SMBO", "SMHY0", "FBBO", "FBHY0", "SPBO", "OB"]
+    tid = lambda *n: n + ("Tid",)
+    px_check = lambda url, sel, names, expect=None: (lambda: check_px(url, sel, names, expect))
+    c = [
+        ("SCB", "Bostadsbestånd (BO0104T04)", px_check(SCB_API + "BO/BO0104/BO0104D/BO0104T04",
+            [reg, px("Hustyp", ["SMÅHUS", "FLERBOST", "ÖVRHUS", "SPEC"]),
+             px("Upplatelseform", ["1", "2", "3", "ÖVRIGT"])], tid("Region", "Hustyp", "Upplatelseform"))),
+        ("SCB", "Hushållens boende, personer (HushallT31)", px_check(SCB_API + "HE/HE0111/HE0111A/HushallT31",
+            [reg, px("Boendeform", [*boende, "ÖVRIGT", "TOT"]), px("Alder", ["total"]), px("Kon", ["4"])],
+            tid("Region", "Boende", "Alder", "Kon"))),
+        ("SCB", "Hushållens boende, hushåll (HushallT22)", px_check(SCB_API + "HE/HE0111/HE0111A/HushallT22",
+            [reg, px("Hushallstyp", ["SAMTLH"]), px("Boendeform", [*boende, "OVR", "TOT"]),
+             px("ContentsCode", ["HE0111EE"])], tid("Region", "Hushallstyp", "Boende"))),
+        ("SCB", "Byggkostnadsindex (FPIBOM2015)", px_check(SCB_API + "PR/PR0502/PR0502A/FPIBOM2015",
+            [px("Kostnadsslag", ["TOTAL", "MATERIAL", "BYGGKOST", "TRANS"])], ("Typ", "Kostnad", "Tid"),
+            {"Typ": ["FLERBO", "GRUPPSMÅ"]})),
+        ("SCB", "BKI byggnadsmaterial (BKIMAM)", px_check(SCB_API + "PR/PR0502/PR0502A/BKIMAM", [],
+            ("Material", "Tid"))),
+        ("SCB", "Påbörjade/färdigställda per kvartal (LagenhetNyKv16)",
+            px_check(SCB_API + "BO/BO0101/BO0101C/LagenhetNyKv16",
+                     [reg, px("Hustyp", ["FLERBO", "SMÅHUS"]), px("ContentsCode", ["BO0101A4", "BO0101A3"])],
+                     tid("Region", "Hustyp"))),
+        ("SCB", "Ombyggnad (LagenhetOmbNKv)", px_check(SCB_API + "BO/BO0101/BO0101B/LagenhetOmbNKv",
+            [reg, px("ContentsCode", ["000001O2", "000001O1"])], tid("Region"))),
+        ("SCB", "Färdigställda per år (LghReHustypAr)", px_check(SCB_API + "BO/BO0101/BO0101A/LghReHustypAr",
+            [reg, px("Hustyp", ["FLERBO", "SMÅHUS"]), px("ContentsCode", ["BO0101A5"])],
+            tid("Region", "Hustyp"))),
+        ("SCB", "Färdigställda per upplåtelseform (LghReHtypUfAr)",
+            px_check(SCB_API + "BO/BO0101/BO0101A/LghReHtypUfAr",
+                     [reg, px("Hustyp", ["FLERBO", "SMÅHUS"]), px("Upplatelseform", ["1", "2", "3"])],
+                     tid("Region", "Hustyp", "Uppl"))),
+        ("SCB", "Investeringar, fasta priser (NR0103…T17Kv)", px_check(SCB_API + "NR/NR0103/NR0103B/NR0103ENS2010T17Kv",
+            [px("Typ", ["111", "112"]), px("ContentsCode", ["0000000H"]), px("Tid")], ("Typ", "Tid"))),
+        ("SCB", "Investeringar, löpande priser (NR0103…T18Kv)", px_check(SCB_API + "NR/NR0103/NR0103B/NR0103ENS2010T18Kv",
+            [px("Typ", ["111", "112"]), px("Tid")], ("Typ", "Tid"))),
+        ("SCB", "Produktionspris per lägenhetsarea (PrisPerAreorFH02)",
+            px_check(SCB_API + "BO/BO0201/BO0201A/PrisPerAreorFH02",
+                     [px("Region", ["00"]), px("BruttoNetto", ["2"]),
+                      px("ContentsCode", ["000003I4", "000003I2", "000003I6"]), px("Tid")],
+                     ("Region", "BruttoNetto", "Tid"))),
+        ("SCB", "KPI, fastställda årsmedeltal (KPIFastAmed)", px_check(SCB_API + "PR/PR0101/PR0101L/KPIFastAmed",
+            [px("Tid")], ("Tid",))),
+        ("SCB", "Folkmängd (BefUtvKon1749)", px_check(SCB_API + "BE/BE0101/BE0101G/BefUtvKon1749",
+            [px("Kon", ["1+2"]), px("ContentsCode", ["000000LV"])], ("Kon", "Tid"))),
+        ("KI", "Konfidensindikatorn (matchning på namn)", check_ki_indikator),
+        ("KI", "Byggandet (Barboam, frågor 101/201/104/204/102)",
+            lambda: check_ki_foretag(["101", "201", "104", "204", "102"], "S",
+                                     ["BBYG", "B41000", "B42000", "B43000"])),
+        ("KI", "Främsta hinder (Barboam, frågor 1082–1087)",
+            lambda: check_ki_foretag(["1082", "1083", "1084", "1086", "1087"], "O",
+                                     ["BBYG", "B41000", "B42000"])),
+        ("KI", "Hushållens ekonomi (hushall.px)", px_check(KI_API + "hushall/hushall.px",
+            [px("Fråga", ["Q010", "Q020"]), px("Serie", ["S"]), px("Grupp", ["100", "701", "702", "703"])],
+            ("Fraga", "Serie", "Grupp", "Tid"), {"Grupp": ["100", "701", "702", "703"]})),
+    ]
+    for ch in EUROSTAT_CHARTS:
+        c.append(("Eurostat", f"{ch['title']} – {ch['subtitle']} ({ch['code']})", lambda ch=ch: check_eurostat(ch)))
+    return c
+
+
+def page_kontroll():
+    st.write("Provar varje hämtning appen gör mot källorna och visar om den fungerar, om efterfrågade "
+             "serier saknas och vilken den senaste perioden är. Kontrollen hämtar färsk data (cachen töms).")
+    if st.button("Kör kontroll"):
+        st.cache_data.clear()
+        checks, rows = build_checks(), []
+        bar = st.progress(0.0, text="Startar …")
+        for i, (src_, name, fn) in enumerate(checks):
+            bar.progress(i / len(checks), text=f"{name}")
+            t0 = time.time()
+            try:
+                r = fn()
+                status = "⚠️ Kontrollera" if r["issues"] else "✅ OK"
+                rows.append((src_, name, status, r["latest"] or "–", r["rows"], "; ".join(r["issues"])))
+            except Exception as e:
+                rows.append((src_, name, "❌ Fel", "–", 0, str(e)[:300]))
+        bar.empty()
+        st.session_state["check_result"] = (datetime.now(), pd.DataFrame(
+            rows, columns=["Källa", "Hämtning", "Status", "Senaste period", "Rader", "Kommentar"]))
+    if "check_result" not in st.session_state:
+        return
+    when, df = st.session_state["check_result"]
+    ok, warn, err = (df["Status"].str.contains(t).sum() for t in ("OK", "Kontrollera", "Fel"))
+    st.subheader(f"Resultat {when:%Y-%m-%d %H:%M}")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("OK", ok)
+    c2.metric("Att kontrollera", warn)
+    c3.metric("Fel", err)
+    st.dataframe(df, hide_index=True)
+    st.download_button("📥 Hämta resultatet", to_excel(df), file_name="datakontroll.xlsx",
+                       mime=XLSX_MIME, key="dl_kontroll")
+
+
 # ───────────────────────── Huvudprogram ─────────────────────────
 # Obs: st.tabs kör koden i ALLA flikar vid varje interaktion. Med en radioknapp
 # körs bara vald sida, vilket gör appen betydligt snabbare.
@@ -908,6 +1116,7 @@ PAGES = {
     "Ny- och ombyggnad": page_bygge,
     "Eurostat": page_eurostat,
     "BP": page_bp,
+    "Datakontroll": page_kontroll,
 }
 
 with st.sidebar:
@@ -921,6 +1130,8 @@ with st.sidebar:
 
 st.title("Statistik 📊")
 page = st.radio("Sida", list(PAGES), horizontal=True, label_visibility="collapsed")
+st.session_state["stale"] = {}   # fylls på av hämtningar som föll tillbaka på sparad data
+banner = st.empty()
 try:
     PAGES[page]()
 except requests.RequestException as e:
@@ -929,3 +1140,9 @@ except requests.RequestException as e:
     if resp is not None:
         st.caption("Serverns svar (kan visa vad som är fel i anropet):")
         st.code(resp.text[:600] or "(tomt svar)")
+finally:
+    if st.session_state.get("stale"):
+        lines = [f"- {k}: sparad {datetime.fromtimestamp(t):%Y-%m-%d %H:%M}" for k, (t, _) in
+                 st.session_state["stale"].items()]
+        banner.warning("Källan svarar inte just nu. Den här sidan visar **sparad data** från senaste "
+                       "lyckade hämtning:\n" + "\n".join(lines))
