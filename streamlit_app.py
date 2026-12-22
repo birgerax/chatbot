@@ -33,6 +33,9 @@ CHART_PLOT_H = 300
 CHART_FONT = 12
 CHART_TITLE_X = 60  # rubrikens avstånd från vänsterkanten (ritytan börjar på 70 px)
 CHART_TITLE_GAP = 16  # avstånd i px mellan rubrikblockets nederkant och ritytan
+PERIODS = {"Standard": None, "Senaste 3 åren": 3, "Senaste 5 åren": 5, "Senaste 10 åren": 10,
+           "Senaste 20 åren": 20, "Allt": 0}
+EXPORT = []  # diagram som visats i den här körningen (till Excel-exporten)
 LEGEND_AUTO, LEGEND_BELOW, LEGEND_RIGHT = "Automatiskt", "Under diagrammet", "Till höger"
 LEGEND_MAX_BELOW = 3  # automatiskt läge: legend under diagrammet endast för så här få serier
 MONTHS = ["jan", "feb", "mar", "apr", "maj", "jun", "jul", "aug", "sep", "okt", "nov", "dec"]
@@ -382,12 +385,56 @@ def ui(name, default):
     return st.session_state.get(name, default)
 
 
+def apply_period(wide, window=None):
+    """Begränsar diagrammets period enligt valet i sidopanelen. 'Standard' = sidans eget fönster
+    (window = antal senaste perioder, eller allt om None)."""
+    choice = ui("chart_period", "Standard")
+    years = PERIODS.get(choice)
+    if choice == "Standard":
+        return wide.tail(window) if window else wide
+    if not years:  # "Allt"
+        return wide
+    dates = [period_to_date(p) for p in wide.index]
+    if not dates or any(d is None for d in dates):
+        return wide
+    last = max(dates)
+    cutoff = datetime(last.year - years, last.month, 1)
+    return wide[[d >= cutoff for d in dates]]
+
+
+def export_workbook():
+    """Alla diagram som visats på sidan: ett blad per diagram + ett blad med källor och förklaringar."""
+    names, used = [], set()
+    for e in EXPORT:
+        base = re.sub(r"[\[\]:*?/\\]", "", f"{e['title']} {e['subtitle'] or ''}").strip()[:25] or "Data"
+        name, n = base, 2
+        while name.lower() in used:
+            name, n = f"{base[:22]}_{n}", n + 1
+        used.add(name.lower())
+        names.append(name)
+    info = pd.DataFrame(
+        [(n, e["title"], e["subtitle"] or "", e["source"], e["url"], e["note"] or "") for n, e in zip(names, EXPORT)],
+        columns=["Blad", "Rubrik", "Underrubrik", "Källa", "Länk till källan", "Förklaring"])
+    info["Hämtad"] = f"{datetime.now():%Y-%m-%d %H:%M}"
+    out = BytesIO()
+    with pd.ExcelWriter(out, engine="xlsxwriter") as w:
+        info.to_excel(w, index=False, sheet_name="Källor och förklaringar")
+        w.sheets["Källor och förklaringar"].set_column(0, 6, 30)
+        for n, e in zip(names, EXPORT):
+            e["df"].to_excel(w, index=False, sheet_name=n)
+    return out.getvalue()
+
+
 def line_chart(wide, title, source, source_url, subtitle=None, colors=None, width=None,
-               y_title=None, y_range=None, y_suffix=None, dashed=("Total", "Totalt"), key=None, note=None):
+               y_title=None, y_range=None, y_suffix=None, dashed=("Total", "Totalt"), key=None, note=None, window=None):
     """EN funktion för alla linjediagram. `wide`: index = period, kolumner = serier."""
     width = width or ui("chart_width", CHART_WIDTH)
     fs = ui("chart_font", CHART_FONT)
     wide = wide.dropna(how="all")
+    full = wide
+    wide = apply_period(wide, window)
+    if isinstance(y_range, str):  # "index" / "auto": räknas på det som visas
+        y_range = auto_range(wide, index=(y_range == "index"))
     periods = list(wide.index)
     labels = [pretty(p) for p in periods]
     colors = colors or PALETTE
@@ -440,8 +487,10 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
             dict(xref="paper", yref="paper", x=0, y=-source_y, xanchor="left",
                  yanchor="bottom", showarrow=False, font=dict(size=12),
                  text=f'Källa: <a href="{source_url}">{source}</a>')])
-    show_fig(fig, wide.rename_axis("Period").reset_index(), key,
-             note=note or definition_for(f"{title} {subtitle}"))
+    note = note or definition_for(f"{title} {subtitle}")
+    EXPORT.append(dict(title=title, subtitle=subtitle, source=source, url=source_url, note=note,
+                       df=wide.rename_axis("Period").reset_index()))
+    show_fig(fig, wide.rename_axis("Period").reset_index(), key, note=note)
     return fig
 
 
@@ -617,7 +666,7 @@ def boende_charts(wide, missing, what, src):
     by_type = pd.DataFrame({k: wide[v].sum(axis=1, min_count=len(v)) for k, v in groups.items()})
     for df, title, colors in ((detail, f"Andel {what} efter boendeform, riket", BOENDE_COLORS),
                               (by_type, f"Andel {what} efter hustyp, riket", HUSTYP_COLORS)):
-        line_chart(df, title, "SCB och egna beräkningar", src, subtitle="", colors=colors, y_title="Procent", y_range=auto_range(df))
+        line_chart(df, title, "SCB och egna beräkningar", src, subtitle="", colors=colors, y_title="Procent", y_range="auto")
 
 
 def page_boende():
@@ -850,11 +899,12 @@ KI_WEB = "https://statistik.konj.se/PxWeb/pxweb/sv/KonjBar/KonjBar__"
 KI_SRC = "Konjunkturinstitutet"
 
 
-def ki_series(df, col, mapping, start="2010M05", n=61):
-    """Pivotera, välj/byt namn på serier och behåll de senaste n perioderna (originalet: -61)."""
+def ki_series(df, col, mapping, start="2010M05", n=None):
+    """Pivotera och välj/byt namn på serier. n: behåll bara de senaste n perioderna (annars alla)."""
     wide = df.pivot(index="Tid", columns=col, values="value")
     wide = wide[[c for c in mapping if c in wide.columns]].rename(columns=mapping)
-    return wide.loc[start:].tail(n)
+    wide = wide.loc[start:]
+    return wide.tail(n) if n else wide
 
 
 def ki_foretag(fragor, serie):
@@ -882,8 +932,8 @@ def ki_konfidens():
     raw = px_fetch(url, [px("Indikator", list(found))], names=("Indikator", "Tid"))
     w = ki_series(raw, "Indikator", found)
     line_chart(w, "Konfidensindikatorn", KI_SRC, KI_WEB + "indikatorer/Indikatorm.px/",
-               subtitle="Index medelvärde = 100", colors=KI_COLORS,
-               y_range=auto_range(w, index=True))
+               subtitle="Index medelvärde = 100", colors=KI_COLORS, window=61,
+               y_range="index")
     metrics(w, list(w.columns)[1:4], pct=False)  # delbranscherna (hus, anläggning, special)
 
 
@@ -897,7 +947,7 @@ def ki_byggandet():
     raw = ki_foretag(list(titles), "S")  # en hämtning för alla fem diagram
     for q, title in titles.items():
         w = ki_series(raw[raw["Fraga"] == q], "Grupp", five)
-        line_chart(w, title, KI_SRC, KI_WEB + "ftgmanad/Barboam.px/", colors=KI_COLORS, y_range=auto_range(w, index=True))
+        line_chart(w, title, KI_SRC, KI_WEB + "ftgmanad/Barboam.px/", colors=KI_COLORS, y_range="index", window=61)
 
 
 def ki_hinder():
@@ -909,7 +959,7 @@ def ki_hinder():
     choice = st.selectbox("Bransch:", list(groups), format_func=groups.get)  # ersätter tre kodblock
     w = ki_series(raw[raw["Grupp"] == choice], "Fraga", hinder, start="2022M01")
     line_chart(w, f"Främsta hinder för {groups[choice]}", KI_SRC, KI_WEB + "ftgmanad/Barboam.px/",
-               colors=KI_COLORS_2, y_range=auto_range(w))
+               colors=KI_COLORS_2, y_range="auto")
 
 
 def ki_hushall():
@@ -926,7 +976,7 @@ def ki_hushall():
             if suffix == "":
                 w.columns = [q]  # en enda serie, som i originalet
             line_chart(w, title + suffix, KI_SRC, KI_WEB + "hushall/hushall.px/",
-                       subtitle=None, colors=KI_COLORS_2, y_range=auto_range(w))
+                       subtitle=None, colors=KI_COLORS_2, y_range="auto", window=61)
 
 
 def page_ki():
@@ -947,9 +997,9 @@ def page_invest():
     raw = px_fetch(SCB_API + "NR/NR0103/NR0103B/" + table, sel, names=("Typ", "Tid"))
     # px("Tid") hämtar alla kvartal, så den fasta listan "1993K1 … 2026K1" behövs inte längre.
     w = (raw.pivot(index="Tid", columns="Typ", values="value")[list(types)]
-         .rename(columns=types).tail(61))
+         .rename(columns=types))
     line_chart(w, "Investeringar inom bygg och anläggning", "SCB",
-               SCB_DB + f"NR__NR0103__NR0103B/{table}/", y_range=auto_range(w),
+               SCB_DB + f"NR__NR0103__NR0103B/{table}/", y_range="auto", window=61,
                subtitle=f"Mnkr, säsongsrensade {basis.lower()}, "
                         f"senaste utfall: {pretty(w.index[-1])}")
     metrics(w, decimals=0)
@@ -1284,6 +1334,9 @@ PAGES = {
 }
 
 with st.sidebar:
+    st.header("Visa")
+    st.selectbox("Period för diagrammen", list(PERIODS), key="chart_period",
+                 help="Standard = sidans egna fönster (oftast de senaste 5 åren för månadsdata).")
     st.header("Utseende")
     st.slider("Diagrambredd (px)", 500, 1400, CHART_WIDTH, 50, key="chart_width")
     st.slider("Diagramhöjd (px)", 250, 700, CHART_PLOT_H, 10, key="chart_height")
@@ -1305,6 +1358,11 @@ except requests.RequestException as e:
         st.caption("Serverns svar (kan visa vad som är fel i anropet):")
         st.code(resp.text[:600] or "(tomt svar)")
 finally:
+    if EXPORT:
+        st.divider()
+        st.download_button("📥 Hämta alla diagram på sidan (Excel)", export_workbook(),
+                           file_name="statistik_sidan.xlsx", mime=XLSX_MIME, key="dl_alla")
+        st.caption("Ett blad per diagram, plus ett blad med källor och förklaringar. Visar den period som är vald i sidopanelen.")
     if st.session_state.get("stale"):
         lines = [f"- {k}: sparad {datetime.fromtimestamp(t):%Y-%m-%d %H:%M}" for k, (t, _) in
                  st.session_state["stale"].items()]
