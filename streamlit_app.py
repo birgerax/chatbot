@@ -17,6 +17,7 @@ from io import BytesIO
 from pathlib import Path
 
 import eurostat
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import requests
@@ -47,6 +48,17 @@ PLOT_CONFIG = {"displaylogo": False,
                "toImageButtonOptions": {"format": "png", "filename": "figur", "scale": 2}}
 
 SCB_API = "https://api.scb.se/OV0104/v1/doris/sv/ssd/START/"
+# SCB:s nya API (PxWebApi v2). Det gamla (v1) upphör vid årsskiftet 2026/2027. Tabellerna identifieras nu med
+# ett TAB-id (kolumnen "Matris" på tabellens sida i Statistikdatabasen). Sidorna använder fortfarande de gamla
+# v1-adresserna som nycklar; _px_download översätter dem hit.
+SCB_V2 = "https://statistikdatabasen.scb.se/api/v2"
+SCB_TABLES = {
+    "BO0104T04": "TAB824", "HushallT31": "TAB1268", "HushallT22": "TAB1540", "FPIBOM2015": "TAB4410",
+    "BKIMAM": "TAB6274", "LagenhetNyKv16": "TAB4572", "LagenhetOmbNKv": "TAB4830",
+    "LghReHustypAr": "TAB2538", "LghReHtypUfAr": "TAB4193", "NR0103ENS2010T17Kv": "TAB4146",
+    "NR0103ENS2010T18Kv": "TAB4147", "PrisPerAreorFH02": "TAB1626", "KPIFastAmed": "TAB4352",
+    "BefUtvKon1749": "TAB4365",
+}
 SCB_DB = "https://www.statistikdatabasen.scb.se/pxweb/sv/ssd/START__"
 KI_API = "https://statistik.konj.se/PxWeb/api/v1/sv/KonjBar/"
 
@@ -64,12 +76,135 @@ def px(code, values=None, filter=None):
     return {"code": code, "selection": sel}
 
 
-def _px_post(url, selections):
-    return requests.post(url, json={"query": selections, "response": {"format": "json"}}, timeout=TIMEOUT)
+def scb_table_id(url):
+    """v1-adress → v2-tabell-id, eller None om adressen inte är en känd SCB-tabell."""
+    if "api.scb.se/OV0104" not in url:
+        return None
+    return SCB_TABLES.get(url.rstrip("/").split("/")[-1])
+
+
+def _v2_codes(dim):
+    idx = dim["category"]["index"]
+    return list(idx) if isinstance(idx, list) else [c for c, _ in sorted(idx.items(), key=lambda kv: kv[1])]
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def v2_meta(tab):
+    """Tabellens variabler hos SCB v2: koder, texter och om variabeln får elimineras."""
+    r = requests.get(f"{SCB_V2}/tables/{tab}/metadata", params={"lang": "sv"}, timeout=TIMEOUT)
+    if not r.ok:
+        raise requests.HTTPError(f"{r.status_code} {r.reason} – {r.text.strip()[:200]}", response=r)
+    js = json.loads(r.content.decode("utf-8-sig"))
+    variables = {}
+    for vid in js["id"]:
+        d = js["dimension"][vid]
+        labels = d["category"].get("label", {})
+        variables[vid] = dict(values=[(c, labels.get(c, c)) for c in _v2_codes(d)],
+                              elimination=bool(d.get("extension", {}).get("elimination", False)))
+    role = js.get("role") or {}
+    return dict(ids=list(js["id"]), vars=variables, time=(role.get("time") or [None])[0],
+                metric=(role.get("metric") or [None])[0])
+
+
+def _v2_selection(selections):
+    """v1-urval → v2-urval. 'vs:Namn' (v1-värdemängd) blir kodlistan 'vs_Namn'."""
+    out = []
+    for sel in selections:
+        f = sel["selection"]
+        flt, vals = f["filter"], list(f.get("values") or [])
+        item = {"variableCode": sel["code"]}
+        if flt == "all":
+            item["valueCodes"] = vals or ["*"]
+        elif flt.startswith("vs:"):
+            item["codelist"] = "vs_" + flt[3:]
+            item["valueCodes"] = vals or ["*"]
+        else:
+            if not vals:
+                continue
+            item["valueCodes"] = vals
+        out.append(item)
+    return out
+
+
+def _jsonstat_to_df(js, names=None):
+    """JSON-stat 2 → DataFrame i samma form som v1-hämtningen gav: dimensioner som kolumner (tid sist),
+    mått som kolumner (ett mått heter 'value', flera heter sin kod och 'value' är det första)."""
+    ids = list(js["id"])
+    dims = js["dimension"]
+    role = js.get("role") or {}
+    metric = (role.get("metric") or [None])[0] or ("ContentsCode" if "ContentsCode" in ids else None)
+    time = (role.get("time") or [None])[0] or ("Tid" if "Tid" in ids else None)
+    cats = [_v2_codes(dims[d]) for d in ids]
+    n = int(np.prod([len(c) for c in cats])) if cats else 0
+    raw = js["value"]
+    if isinstance(raw, dict):
+        arr = np.full(n, np.nan)
+        for k, v in raw.items():
+            arr[int(k)] = np.nan if v is None else pd.to_numeric(v, errors="coerce")
+    else:
+        arr = pd.to_numeric(pd.Series(raw), errors="coerce").to_numpy(dtype=float)
+    if len(arr) != n:
+        raise ValueError(f"JSON-stat: {len(arr)} värden men {n} celler enligt dimensionerna")
+    df = pd.DataFrame({"value": arr}, index=pd.MultiIndex.from_product(cats, names=ids)).reset_index()
+    others = [d for d in ids if d != metric]
+    if time in others:  # v1 hade tiden sist; sidorna förlitar sig på det
+        others = [d for d in others if d != time] + [time]
+    if names is not None and len(names) != len(others):
+        raise ValueError(f"förväntade {len(names)} dimensioner {tuple(names)}, SCB v2 gav {others}")
+    if metric:
+        codes = _v2_codes(dims[metric])
+        wide = df.pivot(index=others, columns=metric, values="value").reindex(columns=codes).reset_index()
+        wide.columns.name = None
+        if len(codes) == 1:
+            wide = wide.rename(columns={codes[0]: "value"})
+        else:
+            wide["value"] = wide[codes[0]]
+    else:
+        wide = df[others + ["value"]]
+    if names is not None:
+        wide = wide.rename(columns=dict(zip(others, names)))
+    return wide
+
+
+def _px_download_v2(tab, selections, names=None):
+    meta = v2_meta(tab)
+    sel = _v2_selection(selections)
+    have = {s["variableCode"] for s in sel}
+    for vid in meta["ids"]:  # variabler som inte får elimineras måste anges (mått och tid)
+        if vid not in have and not meta["vars"][vid]["elimination"]:
+            sel.append({"variableCode": vid, "valueCodes": ["*"]})
+
+    def post(selection):
+        return requests.post(f"{SCB_V2}/tables/{tab}/data", params={"lang": "sv", "outputFormat": "json-stat2"},
+                             json={"selection": selection}, timeout=TIMEOUT)
+    r = post(sel)
+    if r.status_code in (400, 404) and any("codelist" in s for s in sel):  # kodlistans id kan skilja: prova utan
+        r = post([{k: v for k, v in s.items() if k != "codelist"} for s in sel])
+    if not r.ok:
+        raise requests.HTTPError(f"{r.status_code} {r.reason} – {r.text.strip()[:200]}", response=r)
+    return _jsonstat_to_df(json.loads(r.content.decode("utf-8-sig")), names)
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner="Hämtar data …")
 def _px_download(url, selections, names=None):
+    """SCB-tabeller hämtas från det nya API:et (v2); det gamla (v1) används bara som reserv så länge det finns."""
+    tab = scb_table_id(url)
+    if not tab:
+        return _px_download_v1(url, selections, names)
+    try:
+        return _px_download_v2(tab, selections, names)
+    except Exception as e2:
+        try:
+            return _px_download_v1(url, selections, names)
+        except Exception as e1:
+            raise requests.HTTPError(f"SCB v2: {e2} | v1: {e1}") from e1
+
+
+def _px_post(url, selections):
+    return requests.post(url, json={"query": selections, "response": {"format": "json"}}, timeout=TIMEOUT)
+
+
+def _px_download_v1(url, selections, names=None):
     """Hämtar en PxWeb-tabell som DataFrame i långt format.
     Dimensionerna blir kolumner (byt namn med `names`), mätvärdet heter 'value'
     om tabellen har ett enda innehållsmått. '..' blir NaN."""
@@ -143,6 +278,9 @@ def px_fetch(url, selections, names=None):
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def px_meta(url):
     """Variabler i en PxWeb-tabell: {variabelkod: [(värdekod, värdetext), ...]} (GET)."""
+    tab = scb_table_id(url)
+    if tab:
+        return {v: d["values"] for v, d in v2_meta(tab)["vars"].items()}
     r = requests.get(url, timeout=TIMEOUT)
     r.raise_for_status()
     js = json.loads(r.content.decode("utf-8-sig"))
@@ -152,6 +290,9 @@ def px_meta(url):
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def px_required(url):
     """Variabler som MÅSTE anges i anropet (de som inte får elimineras)."""
+    tab = scb_table_id(url)
+    if tab:
+        return [v for v, d in v2_meta(tab)["vars"].items() if not d["elimination"]]
     r = requests.get(url, timeout=TIMEOUT)
     r.raise_for_status()
     js = json.loads(r.content.decode("utf-8-sig"))
@@ -693,6 +834,9 @@ def page_boende():
 
 # ───────────────────────── Sida: BKI ─────────────────────────
 def page_bki():
+    st.info("SCB: byggkostnadsindexets tabeller (basår 2015 resp. 1968) uppdateras inte efter 2027. Från januari 2028 "
+            "publiceras BKI kvartalsvis med basår 2025 = 100, och då bara inklusive löneglidning. "
+            "Serierna i den här appen behöver därför ersättas när de nya tabellerna finns.", icon="ℹ️")
     url = SCB_API + "PR/PR0502/PR0502A/FPIBOM2015"
     src = SCB_DB + "PR__PR0502__PR0502A/FPIBOM2015/"
     base = "2021M01"
@@ -1175,8 +1319,9 @@ def _latest(df, col="Tid"):
 
 def check_px(url, selections, names, expect=None):
     """Samma anrop som sidan gör. Vid fel visas vilka efterfrågade värden som inte längre finns."""
-    try:
-        df = _px_download(url, selections, names)
+    tab = scb_table_id(url)
+    try:  # SCB: testa det nya API:et direkt, annars döljer reserven (v1) att v2 inte fungerar
+        df = _px_download_v2(tab, selections, names) if tab else _px_download(url, selections, names)
     except Exception as e:
         _, dropped = px_filter(url, selections)
         raise RuntimeError(f"{e}" + (f" – saknade värden: {', '.join(dropped)}" if dropped else ""))
@@ -1284,6 +1429,8 @@ def build_checks():
 
 
 def page_kontroll():
+    st.warning("SCB:s gamla API (v1) upphör vid årsskiftet 2026/2027. SCB-raderna nedan testar därför det nya "
+               "API:et (v2) direkt, och ❌ betyder att appen inte skulle fungera efter årsskiftet.")
     st.write("Provar varje hämtning appen gör mot källorna och visar om den fungerar, om efterfrågade "
              "serier saknas och vilken den senaste perioden är. Kontrollen hämtar färsk data (cachen töms).")
     if st.button("Kör kontroll"):
