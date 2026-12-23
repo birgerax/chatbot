@@ -37,6 +37,8 @@ CHART_TITLE_GAP = 16  # avstånd i px mellan rubrikblockets nederkant och rityta
 PERIODS = {"Standard": None, "Senaste 3 åren": 3, "Senaste 5 åren": 5, "Senaste 10 åren": 10,
            "Senaste 20 åren": 20, "Allt": 0}
 EXPORT = []  # diagram som visats i den här körningen (till Excel-exporten)
+UPP_UPP = "Uppräknat (SCB:s genomsnittliga eftersläpning)"
+UPP_EJ = "Ej uppräknat (som i databasen)"
 LEGEND_AUTO, LEGEND_BELOW, LEGEND_RIGHT = "Automatiskt", "Under diagrammet", "Till höger"
 LEGEND_MAX_BELOW = 3  # automatiskt läge: legend under diagrammet endast för så här få serier
 MONTHS = ["jan", "feb", "mar", "apr", "maj", "jun", "jul", "aug", "sep", "okt", "nov", "dec"]
@@ -76,6 +78,16 @@ def px(code, values=None, filter=None):
     return {"code": code, "selection": sel}
 
 
+def _scb_call(method, url, **kw):
+    """GET/POST mot SCB v2 med omförsök vid 429 (gränsen är 30 anrop per 10 s och IP-adress)."""
+    for attempt in range(4):
+        r = method(url, timeout=TIMEOUT, **kw)
+        if r.status_code != 429:
+            return r
+        time.sleep(2 + 2 * attempt)
+    return r
+
+
 def scb_table_id(url):
     """v1-adress → v2-tabell-id, eller None om adressen inte är en känd SCB-tabell."""
     if "api.scb.se/OV0104" not in url:
@@ -91,7 +103,7 @@ def _v2_codes(dim):
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def v2_meta(tab):
     """Tabellens variabler hos SCB v2: koder, texter och om variabeln får elimineras."""
-    r = requests.get(f"{SCB_V2}/tables/{tab}/metadata", params={"lang": "sv"}, timeout=TIMEOUT)
+    r = _scb_call(requests.get, f"{SCB_V2}/tables/{tab}/metadata", params={"lang": "sv"})
     if not r.ok:
         raise requests.HTTPError(f"{r.status_code} {r.reason} – {r.text.strip()[:200]}", response=r)
     js = json.loads(r.content.decode("utf-8-sig"))
@@ -175,8 +187,8 @@ def _px_download_v2(tab, selections, names=None):
             sel.append({"variableCode": vid, "valueCodes": ["*"]})
 
     def post(selection):
-        return requests.post(f"{SCB_V2}/tables/{tab}/data", params={"lang": "sv", "outputFormat": "json-stat2"},
-                             json={"selection": selection}, timeout=TIMEOUT)
+        return _scb_call(requests.post, f"{SCB_V2}/tables/{tab}/data",
+                         params={"lang": "sv", "outputFormat": "json-stat2"}, json={"selection": selection})
     r = post(sel)
     if r.status_code in (400, 404) and any("codelist" in s for s in sel):  # kodlistans id kan skilja: prova utan
         r = post([{k: v for k, v in s.items() if k != "codelist"} for s in sel])
@@ -489,9 +501,10 @@ def show_fig(fig, df, key, note=None):
 # Förklaringar som visas under diagrammen. Första träffen (regex mot "titel underrubrik") gäller,
 # så specifika mönster står före allmänna. Texterna beskriver vad siffrorna är; se källan för exakta definitioner.
 DEFINITIONS = [
-    (r"rullande årstal", "Rullande årstal = summan av de fyra senaste kvartalen, beräknad på de ej uppräknade kvartalsvärdena."),
+    (r"rullande årstal", "Rullande årstal = summan av de fyra senaste kvartalen, beräknad på de ej uppräknade kvartalsvärdena (databasens värden)."),
     (r"(Påbörjade|Färdigställda) bostäder per kvartal", "Antal lägenheter i nybyggda hus per kvartal, ej uppräknat för bortfall. "
-        "Ombyggnad ingår inte. Uppräknade värden publiceras separat av SCB."),
+        "Ombyggnad ingår inte. Senaste kvartalet är kraftigt underskattat (SCB: 20–60 procent för påbörjade, ungefär 2 procent efter ett år; "
+        "färdigställda i samma storleksordning). Uppräknade värden publiceras separat av SCB."),
     (r"per år och upplåtelseform", "Färdigställda lägenheter per år efter upplåtelseform (hyresrätt, bostadsrätt, äganderätt)."),
     (r"färdigställda bostäder per år", "Antal färdigställda lägenheter per år (SCB). Andelen beräknas på summan av flerbostadshus och småhus."),
     (r"Nettoförändring", "Nettoförändring av antalet lägenheter genom ombyggnad av flerbostadshus per kvartal (tillkommande minus försvinnande lägenheter)."),
@@ -519,6 +532,85 @@ DEFINITIONS = [
 
 def definition_for(text):
     return next((d for pat, d in DEFINITIONS if re.search(pat, text, re.IGNORECASE)), None)
+
+
+# ───────────────────────── Uppräkning av påbörjade/färdigställda ─────────────────────────
+# SCB:s databas innehåller ej uppräknade siffror. I översiktstabellen räknar SCB upp INNEVARANDE ÅRS hittills
+# rapporterade kvartal med den genomsnittliga eftersläpningen för motsvarande period de senaste åren. Faktorn
+# ändras från publicering till publicering (och skiljer mellan påbörjade och färdigställda), så den läses i första
+# hand från SCB:s sida. Misslyckas det används värdena nedan (uppdatera dem när SCB publicerar nytt).
+SCB_OVERSIKT_URL = ("https://www.scb.se/hitta-statistik/statistik-efter-amne/boende-bebyggelse-och-mark/"
+                    "byggande-och-ombyggnad/bygglov-nybyggnad-och-ombyggnad/pong/tabell-och-diagram/nybyggnad/"
+                    "nybyggnad-av-bostader-oversiktstabell-preliminara-siffror/")
+UPPRAKNING_MANUELL = dict(ar=2026, kvartal_fran=1, kvartal_till=3, paborjade=6.0, fardigstallda=16.0,
+                          scb_paborjade=20200, scb_fardigstallda=20350,
+                          kalla="manuellt inlagda värden från SCB:s översiktstabell (publicerad 2026-11-23)")
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def hamta_uppraekning():
+    """Uppräkningsfaktorer (procent) och SCB:s egna uppräknade totaler, helst direkt från SCB:s sida."""
+    info = dict(UPPRAKNING_MANUELL, automatisk=False)
+    try:
+        r = requests.get(SCB_OVERSIKT_URL, timeout=TIMEOUT)
+        r.raise_for_status()
+        text = BeautifulSoup(r.text, "html.parser").get_text("\n")
+        pct = re.search(r"uppräknade med\s+(\d+(?:[.,]\d+)?)\s+procent för påbörjade lägenheter och\s+"
+                        r"(\d+(?:[.,]\d+)?)\s+procent för färdigställda", text)
+        kv = re.search(r"Kvartal\s*(\d)\s*[-–]\s*(\d)", text)
+        yr = re.search(r"\b(20\d\d)\*", text)
+        if not (pct and kv and yr):
+            raise ValueError("SCB:s sida har ändrat format")
+        toks = [t.strip().replace("\u00a0", " ") for t in text.split("\n") if t.strip()]
+        tot = [int(re.sub(r"\D", "", toks[i + 1])) for i, t in enumerate(toks[:-1])
+               if re.fullmatch(r"20\d\d\*", t) and re.fullmatch(r"[\d ]+", toks[i + 1])]
+        info.update(ar=int(yr[1]), kvartal_fran=int(kv[1]), kvartal_till=int(kv[2]),
+                    paborjade=float(pct[1].replace(",", ".")), fardigstallda=float(pct[2].replace(",", ".")),
+                    scb_paborjade=tot[0] if len(tot) > 0 else None,
+                    scb_fardigstallda=tot[1] if len(tot) > 1 else None,
+                    kalla="SCB:s översiktstabell (lästes automatiskt)", automatisk=True)
+    except (requests.RequestException, ValueError, TypeError) as e:
+        info["fel"] = str(e)[:150]
+    return info
+
+
+def uppraekning_for(q_index):
+    """Faktorn gäller bara om den avser samma år och sista kvartal som senaste data. Annars (None, orsak)."""
+    info = hamta_uppraekning()
+    last = max(q_index)
+    year, qn = int(last[:4]), int(last[-1])
+    if info["ar"] != year or info["kvartal_till"] != qn:
+        return None, (f"ingen giltig uppräkning: SCB:s faktor gäller {info['ar']} kvartal {info['kvartal_fran']}–"
+                      f"{info['kvartal_till']}, men senaste data är {pretty(last)}")
+    return info, None
+
+
+def rullande_uppraknad(q, typ):
+    """q: kvartalsvärden (kolumner Flerbostadshus, Småhus). Returnerar (rullande ej uppräknat, rullande med
+    uppräknad sista punkt eller None, info, orsak). Faktorn läggs på årets hittills rapporterade kvartal
+    (som SCB gör) och används bara på sista punkten; tidigare punkter är ej uppräknade."""
+    rolling = q.rolling(4).sum().dropna()
+    rolling["Totalt"] = rolling[["Flerbostadshus", "Småhus"]].sum(axis=1)
+    info, why = uppraekning_for(list(q.index))
+    if info is None:
+        return rolling, None, None, why
+    year = max(q.index)[:4]
+    ytd = q[[t.startswith(year) and int(t[-1]) <= info["kvartal_till"] for t in q.index]].sum()
+    ytd["Totalt"] = ytd[["Flerbostadshus", "Småhus"]].sum()
+    adj = rolling.copy()
+    adj.iloc[-1] = rolling.iloc[-1] + ytd[adj.columns] * info[typ] / 100
+    return rolling, adj, info, None
+
+
+def uppraekning_text(rolling, adj, info, typ):
+    """Förklaring som visas under diagram och kort när sista punkten är uppräknad."""
+    p = info[typ]
+    return (f"Rullande årstal = summan av de fyra senaste kvartalen. Sista punkten är uppräknad med {p:g} % "
+            f"(SCB:s genomsnittliga eftersläpning för {info['ar']} kvartal {info['kvartal_fran']}–{info['kvartal_till']}) "
+            f"och motsvarar {sv(rolling['Totalt'].iloc[-1], 0)} ej uppräknat mot {sv(adj['Totalt'].iloc[-1], 0)} uppräknat. "
+            f"Uppräkningen avser årets rapporterade kvartal sammantaget; det senaste kvartalet ensamt är underskattat "
+            f"betydligt mer (SCB: 20–60 % för påbörjade). Tidigare punkter är ej uppräknade. Faktorn är en uppskattning "
+            f"och kan avvika från utfallet. Källa för procenttalet: {info['kalla']}.")
 
 
 def ui(name, default):
@@ -567,7 +659,8 @@ def export_workbook():
 
 
 def line_chart(wide, title, source, source_url, subtitle=None, colors=None, width=None,
-               y_title=None, y_range=None, y_suffix=None, dashed=("Total", "Totalt"), key=None, note=None, window=None):
+               y_title=None, y_range=None, y_suffix=None, dashed=("Total", "Totalt"), key=None, note=None, window=None,
+               estimate_last=None):
     """EN funktion för alla linjediagram. `wide`: index = period, kolumner = serier."""
     width = width or ui("chart_width", CHART_WIDTH)
     fs = ui("chart_font", CHART_FONT)
@@ -585,11 +678,21 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
     xs, xticks = time_axis(periods, labels)
     fig = go.Figure()
     for i, col in enumerate(wide.columns):
-        fig.add_trace(go.Scatter(
-            x=xs, y=wide[col], name=str(col), mode="lines", customdata=labels,
-            line=dict(color=colors[i % len(colors)], width=2.6,
-                      dash="dash" if col in dashed else "solid"),
-            hovertemplate=f"Tidpunkt: %{{customdata}}<br>{col}: %{{y:,.1f}}<extra></extra>"))
+        color = colors[i % len(colors)]
+        line = dict(color=color, width=2.6, dash="dash" if col in dashed else "solid")
+        hover = f"Tidpunkt: %{{customdata}}<br>{col}: %{{y:,.1f}}<extra></extra>"
+        if estimate_last and len(xs) >= 2:
+            # Sista punkten är en uppskattning: sista sträckan streckad och en ofylld markör
+            fig.add_trace(go.Scatter(x=xs[:-1], y=wide[col].iloc[:-1], name=str(col), mode="lines",
+                                     customdata=labels[:-1], line=line, hovertemplate=hover))
+            fig.add_trace(go.Scatter(x=xs[-2:], y=wide[col].iloc[-2:], mode="lines", showlegend=False,
+                                     hoverinfo="skip", line=dict(color=color, width=2.6, dash="dot")))
+            fig.add_trace(go.Scatter(x=[xs[-1]], y=[wide[col].iloc[-1]], mode="markers", showlegend=False,
+                                     customdata=[f"{labels[-1]} ({estimate_last})"], hovertemplate=hover,
+                                     marker=dict(color="white", size=9, line=dict(color=color, width=2))))
+        else:
+            fig.add_trace(go.Scatter(x=xs, y=wide[col], name=str(col), mode="lines", customdata=labels,
+                                     line=line, hovertemplate=hover))
 
     # Legend. Plotly lägger posterna i liggande legend ofta på en rad var, så höjden räknas med
     # värsta fallet (en rad per serie). Därför hamnar legender med många serier automatiskt till höger,
@@ -629,9 +732,11 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
                  yanchor="bottom", showarrow=False, font=dict(size=12),
                  text=f'Källa: <a href="{source_url}">{source}</a>')])
     note = note or definition_for(f"{title} {subtitle}")
-    EXPORT.append(dict(title=title, subtitle=subtitle, source=source, url=source_url, note=note,
-                       df=wide.rename_axis("Period").reset_index()))
-    show_fig(fig, wide.rename_axis("Period").reset_index(), key, note=note)
+    export_df = wide.rename_axis("Period").reset_index()
+    if estimate_last:
+        export_df["Uppräknad punkt"] = [""] * (len(export_df) - 1) + [estimate_last]
+    EXPORT.append(dict(title=title, subtitle=subtitle, source=source, url=source_url, note=note, df=export_df))
+    show_fig(fig, export_df, key, note=note)
     return fig
 
 
@@ -941,9 +1046,18 @@ def page_bygge():
     line_chart(wide, f"{kind} bostäder per kvartal (ej uppräknat)", "SCB", src)
     metrics(wide, decimals=0)
 
-    rolling = wide.rolling(4).sum().dropna()
-    rolling["Totalt"] = rolling[["Flerbostadshus", "Småhus"]].sum(axis=1)
-    line_chart(rolling, f"{kind} bostäder (rullande årstal)", "SCB och egna beräkningar", src)
+    typ = "paborjade" if kind == "Påbörjade" else "fardigstallda"
+    rolling, adj, info, why = rullande_uppraknad(wide, typ)
+    title_r = f"{kind} bostäder (rullande årstal)"
+    if adj is not None and ui("uppraekning", UPP_UPP) == UPP_UPP:
+        line_chart(adj, title_r, "SCB och egna beräkningar", src, estimate_last=f"uppräknat {info[typ]:g} %",
+                   subtitle=f"Sista punkten uppräknad med {info[typ]:g} % · senaste utfall: {pretty(adj.index[-1])}",
+                   note=uppraekning_text(rolling, adj, info, typ))
+    else:
+        reason = why or "ej uppräknat valt i sidopanelen"
+        line_chart(rolling, title_r, "SCB och egna beräkningar", src, subtitle=f"Ej uppräknat · senaste utfall: {pretty(rolling.index[-1])}",
+                   note=f"Rullande årstal = summan av de fyra senaste kvartalen, ej uppräknat ({reason}). "
+                        "Det senaste kvartalet är kraftigt underskattat enligt SCB.")
 
     if kind == "Färdigställda":
         bygge_fardiga_ar()
@@ -1236,12 +1350,23 @@ def _nybyggnad(code):
     raw = px_fetch(SCB_API + "BO/BO0101/BO0101C/LagenhetNyKv16",
                    [px("Region", ["00"], "vs:RegionRiket99"), px("Hustyp", ["FLERBO", "SMÅHUS"]),
                     px("ContentsCode", [code])], names=("Region", "Hustyp", "Tid"))
-    q = raw.pivot(index="Tid", columns="Hustyp", values="value").sum(axis=1, min_count=2)
-    r = q.rolling(4).sum().dropna()
-    return dict(value=sv(r.iloc[-1], 0), delta=_plus((r.iloc[-1] / r.iloc[-5] - 1) * 100),
-                period=f"senaste fyra kvartalen t.o.m. {pretty(r.index[-1])}", source="SCB",
-                help="Summa av de fyra senaste kvartalen (lägenheter i nybyggda hus, ej uppräknat). "
-                     "Förändringen avser samma period året innan.")
+    q = (raw.pivot(index="Tid", columns="Hustyp", values="value")
+         .rename(columns={"FLERBO": "Flerbostadshus", "SMÅHUS": "Småhus"}))
+    typ = "paborjade" if code == "BO0101A4" else "fardigstallda"
+    rolling, adj, info, why = rullande_uppraknad(q, typ)
+    r = rolling["Totalt"]
+    if adj is not None and ui("uppraekning", UPP_UPP) == UPP_UPP:
+        last = adj["Totalt"].iloc[-1]
+        period = f"fyra kvartal t.o.m. {pretty(r.index[-1])}, uppräknat {info[typ]:g} %"
+        help_ = (f"Summa av de fyra senaste kvartalen (lägenheter i nybyggda hus). Sista kvartalen är uppräknade med "
+                 f"{info[typ]:g} % enligt SCB:s genomsnittliga eftersläpning; ej uppräknat är summan {sv(r.iloc[-1], 0)}. "
+                 "Förändringen avser samma period året innan (ej uppräknad).")
+    else:
+        last = r.iloc[-1]
+        period = f"fyra kvartal t.o.m. {pretty(r.index[-1])}, ej uppräknat"
+        help_ = (f"Summa av de fyra senaste kvartalen (ej uppräknat{'; ' + why if why else ''}). "
+                 "Det senaste kvartalet är underskattat enligt SCB. Förändringen avser samma period året innan.")
+    return dict(value=sv(last, 0), delta=_plus((last / r.iloc[-5] - 1) * 100), period=period, source="SCB", help=help_)
 
 
 def _card_bki():
@@ -1366,6 +1491,29 @@ def check_eurostat(c):
                 issues=[f"saknar data för: {', '.join(miss)}"] if miss else [])
 
 
+def check_uppraekning():
+    """Läser SCB:s uppräkningsfaktorer och jämför vår uppräknade summa för årets kvartal med SCB:s egen tabell."""
+    info = hamta_uppraekning()
+    issues = []
+    if info.get("fel"):
+        issues.append(f"kunde inte läsa SCB:s sida ({info['fel']}); använder manuellt inlagda värden")
+    reg, hus = px("Region", ["00"], "vs:RegionRiket99"), px("Hustyp", ["FLERBO", "SMÅHUS"])
+    raw = _px_download_v2(SCB_TABLES["LagenhetNyKv16"], [reg, hus, px("ContentsCode", ["BO0101A4", "BO0101A3"])],
+                          ("Region", "Hustyp", "Tid"))
+    latest = max(raw["Tid"])
+    if int(latest[:4]) != info["ar"] or int(latest[-1]) != info["kvartal_till"]:
+        issues.append(f"SCB:s faktor gäller {info['ar']} kvartal {info['kvartal_fran']}–{info['kvartal_till']}, "
+                      f"senaste data är {pretty(latest)}")
+    else:
+        for typ, code in (("paborjade", "BO0101A4"), ("fardigstallda", "BO0101A3")):
+            q = raw.pivot(index="Tid", columns="Hustyp", values=code).sum(axis=1)
+            ytd = q[[t.startswith(str(info["ar"])) and int(t[-1]) <= info["kvartal_till"] for t in q.index]].sum()
+            ours, theirs = ytd * (1 + info[typ] / 100), info.get("scb_" + typ)
+            if theirs and abs(ours - theirs) > 100:  # SCB avrundar till 50-tal
+                issues.append(f"{typ}: vår uppräknade summa {sv(ours, 0)} avviker från SCB:s {sv(theirs, 0)}")
+    return dict(rows=len(raw), latest=latest, issues=issues)
+
+
 def build_checks():
     reg = px("Region", ["00"], "vs:RegionRiket99")
     boende = ["SMAG", "SMBO", "SMHY0", "FBBO", "FBHY0", "SPBO", "OB"]
@@ -1412,6 +1560,7 @@ def build_checks():
             lambda: check_px(*kpi_query(), ("Tid",))),
         ("SCB", "Folkmängd (BefUtvKon1749)", px_check(SCB_API + "BE/BE0101/BE0101G/BefUtvKon1749",
             [px("Kon", ["1+2"]), px("ContentsCode", ["000000LV"])], ("Kon", "Tid"))),
+        ("SCB", "Uppräkning av påbörjade/färdigställda (SCB:s översiktstabell)", check_uppraekning),
         ("KI", "Konfidensindikatorn (matchning på namn)", check_ki_indikator),
         ("KI", "Byggandet (Barboam, frågor 101/201/104/204/102)",
             lambda: check_ki_foretag(["101", "201", "104", "204", "102"], "S",
@@ -1484,6 +1633,9 @@ with st.sidebar:
     st.header("Visa")
     st.selectbox("Period för diagrammen", list(PERIODS), key="chart_period",
                  help="Standard = sidans egna fönster (oftast de senaste 5 åren för månadsdata).")
+    st.radio("Påbörjade och färdigställda", [UPP_UPP, UPP_EJ], key="uppraekning",
+             help="SCB:s databas innehåller ej uppräknade siffror. Uppräknat använder SCB:s genomsnittliga "
+                  "eftersläpning för innevarande år på sista punkten i rullande årstal.")
     st.header("Utseende")
     st.slider("Diagrambredd (px)", 500, 1400, CHART_WIDTH, 50, key="chart_width")
     st.slider("Diagramhöjd (px)", 250, 700, CHART_PLOT_H, 10, key="chart_height")
