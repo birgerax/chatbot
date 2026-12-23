@@ -13,7 +13,7 @@ import re
 import time
 import uuid
 from datetime import datetime, timezone
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 
 import eurostat
@@ -381,6 +381,95 @@ def eurostat_wide(code, filters):
     return wide
 
 
+# ── Reala/nominella bostadspriser (BIS). BIS publicerar serierna i sin datatjänst; FRED speglar dem.
+BIS_API = "https://stats.bis.org/api/v2/data/dataflow/BIS/WS_SPP/1.0/Q.{areas}.{kind}.628"
+FRED_CSV = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+BIS_LAND = {"SE": "Sverige", "NO": "Norge", "DK": "Danmark", "FI": "Finland", "DE": "Tyskland",
+            "NL": "Nederländerna", "GB": "Storbritannien", "FR": "Frankrike", "US": "USA"}
+BIS_SOURCE = "National sources, BIS Residential Property Price database"
+BIS_URL = "http://www.bis.org/statistics/pp.htm"
+WEB_HEADERS = {"User-Agent": "Mozilla/5.0 (statistik-app)"}
+
+
+def _quarter_label(x):
+    """'2026-Q2' behålls; datum som '2026-04-01' blir '2026-Q2'."""
+    x = str(x).strip()
+    if re.fullmatch(r"\d{4}-Q[1-4]", x):
+        return x
+    d = pd.to_datetime(x)
+    return f"{d.year}-Q{(d.month - 1) // 3 + 1}"
+
+
+def _bis_download(areas, kind):
+    r = requests.get(BIS_API.format(areas="+".join(areas), kind=kind), params={"format": "csv", "startPeriod": "1990-Q1"},
+                     headers=WEB_HEADERS, timeout=TIMEOUT)
+    if not r.ok:
+        raise requests.HTTPError(f"{r.status_code} {r.reason} – {r.text.strip()[:150]}", response=r)
+    df = pd.read_csv(StringIO(r.text))
+    up = {c.upper(): c for c in df.columns}
+    area = up.get("REF_AREA") or next(c for c in df.columns if "area" in c.lower())
+    tp = up.get("TIME_PERIOD") or next(c for c in df.columns if "period" in c.lower())
+    val = up.get("OBS_VALUE") or next(c for c in df.columns if "value" in c.lower())
+    df["_a"] = df[area].astype(str).str.split(":").str[0].str.strip()  # 'SE' eller 'SE: Sweden'
+    df["_t"] = df[tp].map(_quarter_label)
+    wide = df.pivot_table(index="_t", columns="_a", values=val, aggfunc="first").sort_index()
+    wide.columns.name, wide.index.name = None, None
+    return wide
+
+
+def _fred_download(areas, kind):
+    ids = [f"Q{a}{kind}628BIS" for a in areas]
+    r = requests.get(FRED_CSV, params={"id": ",".join(ids), "cosd": "1990-01-01"}, headers=WEB_HEADERS, timeout=TIMEOUT)
+    if not r.ok:
+        raise requests.HTTPError(f"{r.status_code} {r.reason}", response=r)
+    df = pd.read_csv(StringIO(r.text), na_values=".")
+    date_col = df.columns[0]
+    wide = df.set_index(date_col)[[i for i in ids if i in df.columns]]
+    wide.columns = [areas[ids.index(i)] for i in wide.columns]
+    wide.index = [_quarter_label(d) for d in wide.index]
+    return wide.dropna(how="all").sort_index()
+
+
+@st.cache_data(ttl=12 * 3600, show_spinner="Hämtar bostadspriser …")
+def _real_prices_download(areas, kind="R"):
+    """Index 2010 = 100 per land. BIS först, FRED som reserv. Returnerar DataFrame med .attrs['source']."""
+    errors = []
+    for name, fn in (("BIS", _bis_download), ("FRED", _fred_download)):
+        try:
+            w = fn(list(areas), kind)
+            w = w[[a for a in areas if a in w.columns]].dropna(how="all")
+            if w.empty:
+                raise ValueError("inga av de efterfrågade länderna fanns i svaret")
+            w.attrs["source"] = name
+            return w
+        except Exception as e:
+            errors.append(f"{name}: {str(e)[:110]}")
+    raise requests.HTTPError("; ".join(errors))
+
+
+def real_prices(areas, kind="R"):
+    """kind: 'R' = reala (KPI-deflaterade), 'N' = nominella. Reservdata om båda källorna ligger nere."""
+    areas = tuple(areas)
+    path = _snap_file("bis", areas, kind)
+    try:
+        w = _real_prices_download(areas, kind)
+    except requests.RequestException as e:
+        old = snapshot_load(path, f"BIS {kind}", e)
+        if old is None:
+            raise
+        return old
+    snapshot_save(path, w)
+    return w
+
+
+def rebase_year(wide, year):
+    """Index där genomsnittet av årets kvartal = 100."""
+    rows = [str(p).startswith(str(year)) for p in wide.index]
+    if not any(rows):
+        raise ValueError(f"basåret {year} finns inte i serien")
+    return wide / wide[rows].mean() * 100
+
+
 # ───────────────────────── Beräkningar ─────────────────────────
 def rebase(wide, base_period):
     """Index där basperioden = 100."""
@@ -520,6 +609,10 @@ DEFINITIONS = [
     (r"Hushållets ekonomi", "Hushållens bedömning enligt KI:s hushållsbarometer, nettotal, säsongsrensat."),
     (r"säsongsrensat", "KI:s företagsbarometer för byggverksamhet, nettotal, säsongsrensat."),
     (r"Kvm beviljade bygglov", "Årlig procentuell förändring av golvytan i beviljade bygglov för bostäder, ej säsongsrensat (Eurostat)."),
+    (r"nominella och reala", "Nominella och reala bostadspriser för Sverige från samma källa (BIS). Reala priser är deflaterade med KPI; "
+        "skillnaden mellan linjerna visar alltså prisutvecklingen i allmänhet. Index, basår enligt underrubriken."),
+    (r"Reala bostadspriser", "Bostadsprisindex deflaterat med respektive lands KPI (BIS). Täckningen varierar: enligt FRED:s beskrivning av BIS-serierna "
+        "avser Sverige både nya och befintliga bostäder, medan USA och Nederländerna bara avser befintliga. Index, basår enligt underrubriken."),
     (r"Bostadsprisindex", "Eurostats bostadsprisindex, totalt. Basår enligt underrubriken."),
     (r"Byggkostnadsindex, nya bostadshus", "Eurostats byggkostnadsindex för nya bostadshus. Basår eller förändring enligt underrubriken."),
     (r"boendeutgifter över 40", "Andel av befolkningen i hushåll där boendeutgifterna överstiger 40 % av disponibel inkomst (Eurostat, årsdata)."),
@@ -1263,6 +1356,39 @@ def page_invest():
     metrics(w, decimals=0)
 
 
+# ───────────────────────── Sida: Bostadspriser (reala, BIS) ─────────────────────────
+def page_bostadspriser():
+    st.subheader("Reala bostadspriser, internationellt", divider=True)
+    valda = st.multiselect("Länder", list(BIS_LAND), default=["SE", "NO", "DK", "FI"], format_func=BIS_LAND.get)
+    bas = st.selectbox("Basår (= 100)", [2010, 2015, 2020], index=1,
+                       help="BIS publicerar index med 2010 = 100. Jämförelsen blir tydligare om alla länder startar på samma nivå ett år.")
+    if not valda:
+        st.info("Välj minst ett land.")
+        return
+    w = real_prices(valda, "R")
+    saknas = [BIS_LAND[a] for a in valda if a not in w.columns]
+    if saknas:
+        st.warning("Hittade ingen serie för: " + ", ".join(saknas))
+    k = w.attrs.get("source", "BIS")  # läses före omräkningen (attrs följer inte alltid med)
+    w = rebase_year(w, bas).rename(columns=BIS_LAND)
+    line_chart(w, "Reala bostadspriser", BIS_SOURCE, BIS_URL, window=60, y_range="auto", key="reala_priser",
+               subtitle=f"Index, {bas} = 100 · deflaterat med KPI · senaste utfall: {pretty(w.index[-1])}")
+    st.subheader("Senaste utfall", divider=True)
+    cols = st.columns(min(len(w.columns), 4))
+    for i, c in enumerate(w.columns):
+        s_ = w[c].dropna()
+        if len(s_) > 4:
+            cols[i % len(cols)].metric(c, sv(s_.iloc[-1], 1), _plus((s_.iloc[-1] / s_.iloc[-5] - 1) * 100), delta_color="off",
+                                       help="Förändring mot samma kvartal året innan (reala priser).")
+    st.caption(f"Hämtat från {k}. Förändringen avser samma kvartal året innan. BIS publicerar med ungefär två kvartals fördröjning.")
+
+    st.subheader("Sverige: nominella och reala priser", divider=True)
+    nom, real = real_prices(["SE"], "N"), real_prices(["SE"], "R")
+    both = pd.DataFrame({"Nominella": nom["SE"], "Reala (KPI-deflaterade)": real["SE"]}).dropna()
+    line_chart(rebase_year(both, bas), "Sverige: nominella och reala bostadspriser", BIS_SOURCE, BIS_URL, window=60,
+               key="nom_real_se", subtitle=f"Index, {bas} = 100 · samma källa (BIS) · senaste utfall: {pretty(both.index[-1])}")
+
+
 # ───────────────────────── Sida: BP ─────────────────────────
 def to_year(q):
     """Kvartalsserie → årssumma + antal kvartal per år."""
@@ -1410,6 +1536,13 @@ def _card_bostadspris():
                 help="Bostadsprisindex för Sverige. Förändringen avser samma kvartal året innan.")
 
 
+def _card_real():
+    w = real_prices(["SE"], "R")["SE"].dropna()
+    return dict(value=sv(w.iloc[-1], 1), delta=_plus((w.iloc[-1] / w.iloc[-5] - 1) * 100),
+                period=f"{pretty(w.index[-1])}, index 2010 = 100, KPI-deflaterat", source="BIS",
+                help="Reala bostadspriser för Sverige (nya och befintliga bostäder). Förändringen avser samma kvartal året innan.")
+
+
 def page_oversikt():
     st.subheader("Senaste utfall", divider=True)
     cards = [("Påbörjade bostäder", lambda: _nybyggnad("BO0101A4")),
@@ -1417,7 +1550,8 @@ def page_oversikt():
              ("Byggkostnadsindex, flerbostadshus", _card_bki),
              ("Bostadsinvesteringar", _card_invest),
              ("Konfidensindikatorn, husbyggande", _card_ki),
-             ("Bostadsprisindex, Sverige", _card_bostadspris)]
+             ("Bostadsprisindex, Sverige", _card_bostadspris),
+             ("Reala bostadspriser, Sverige", _card_real)]
     cols = st.columns(3)
     for i, (label, fn) in enumerate(cards):
         col = cols[i % 3]
@@ -1514,6 +1648,19 @@ def check_uppraekning():
     return dict(rows=len(raw), latest=latest, issues=issues)
 
 
+def check_bis():
+    """BIS först och FRED som reserv: visar vilken väg som fungerar och om länderna finns."""
+    areas = ("SE", "NO", "DK", "FI")
+    w = _real_prices_download(areas, "R")
+    issues = []
+    if w.attrs.get("source") != "BIS":
+        issues.append("BIS svarade inte – FRED användes (CSV-adressen är inte officiellt dokumenterad)")
+    miss = [a for a in areas if a not in w.columns]
+    if miss:
+        issues.append("saknar: " + ", ".join(miss))
+    return dict(rows=int(w.size), latest=str(w.index.max()), issues=issues)
+
+
 def build_checks():
     reg = px("Region", ["00"], "vs:RegionRiket99")
     boende = ["SMAG", "SMBO", "SMHY0", "FBBO", "FBHY0", "SPBO", "OB"]
@@ -1561,6 +1708,7 @@ def build_checks():
         ("SCB", "Folkmängd (BefUtvKon1749)", px_check(SCB_API + "BE/BE0101/BE0101G/BefUtvKon1749",
             [px("Kon", ["1+2"]), px("ContentsCode", ["000000LV"])], ("Kon", "Tid"))),
         ("SCB", "Uppräkning av påbörjade/färdigställda (SCB:s översiktstabell)", check_uppraekning),
+        ("BIS", "Reala bostadspriser, SE/NO/DK/FI (BIS, reserv FRED)", check_bis),
         ("KI", "Konfidensindikatorn (matchning på namn)", check_ki_indikator),
         ("KI", "Byggandet (Barboam, frågor 101/201/104/204/102)",
             lambda: check_ki_foretag(["101", "201", "104", "204", "102"], "S",
@@ -1625,6 +1773,7 @@ PAGES = {
     "Investeringar": page_invest,
     "Ny- och ombyggnad": page_bygge,
     "Eurostat": page_eurostat,
+    "Bostadspriser": page_bostadspriser,
     "BP": page_bp,
     "Datakontroll": page_kontroll,
 }
