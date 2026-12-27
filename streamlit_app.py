@@ -842,12 +842,26 @@ def auto_range(wide, index=False):
     return [lo - 3, hi + margin] if index else [min(0, lo), hi + margin]
 
 
-def metrics(wide, cols=None, pct=True, decimals=1):
-    """Senaste värde och förändring mot föregående period."""
+def metrics(wide, cols=None, pct=True, decimals=1, preliminary_last=False):
+    """Senaste värde och förändring mot föregående period.
+    preliminary_last=True (kvartalsdata med eftersläpning, t.ex. påbörjade): sista kvartalet är ofullständigt och
+    jämförs inte. Nyckeltalet visar i stället senaste kompletta kvartalet mot samma kvartal året innan."""
     cols = cols or list(wide.columns)
     st.subheader("Senaste utfall", divider=True)
+    if preliminary_last:
+        st.caption(f"Senaste kvartalet ({pretty(wide.index[-1])}) är ofullständigt på grund av eftersläpning i "
+                   f"rapporteringen och jämförs därför inte. Förändringen gäller {pretty(wide.index[-2])} mot samma "
+                   f"kvartal året innan ({pretty(wide.index[-6]) if len(wide) >= 6 else 'saknas'}). "
+                   "Värdena är ej uppräknade.")
     for ui, col in zip(st.columns(max(len(cols), 1)), cols):
         s = wide[col].dropna()
+        if preliminary_last:
+            if len(s) < 6:
+                continue
+            last, prev = s.iloc[-2], s.iloc[-6]
+            ui.metric(f"{col} ({pretty(s.index[-2])})", sv(last, decimals), f"{sv((last / prev - 1) * 100)} %")
+            ui.caption(f"Preliminärt {pretty(s.index[-1])}: {sv(s.iloc[-1], decimals)} (ofullständigt)")
+            continue
         if len(s) < 2:
             continue
         last, prev = s.iloc[-1], s.iloc[-2]
@@ -1138,7 +1152,7 @@ def page_bygge():
             .rename(columns={"FLERBO": "Flerbostadshus", "SMÅHUS": "Småhus"}))
 
     line_chart(wide, f"{kind} bostäder per kvartal (ej uppräknat)", "SCB", src)
-    metrics(wide, decimals=0)
+    metrics(wide, decimals=0, preliminary_last=True)
 
     typ = "paborjade" if kind == "Påbörjade" else "fardigstallda"
     rolling, adj, info, why = rullande_uppraknad(wide, typ)
