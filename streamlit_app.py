@@ -13,6 +13,23 @@ import re
 import time
 import uuid
 from datetime import datetime, timezone
+from datetime import timedelta
+
+
+def _sista_soendag(year, month):
+    d = datetime(year, month, 31 if month in (3, 10) else 30)
+    return d - timedelta(days=(d.weekday() + 1) % 7)
+
+
+def svensk_tid(ts):
+    """Unix-tid som svensk lokal tid. Räknas för hand (UTC+1, sommartid UTC+2 mellan sista söndagen i mars och
+    oktober kl. 01 UTC) så att det fungerar även när servern går på UTC och saknar tidszonsdata."""
+    utc = datetime.fromtimestamp(ts, tz=timezone.utc).replace(tzinfo=None)
+    start = _sista_soendag(utc.year, 3).replace(hour=1)
+    end = _sista_soendag(utc.year, 10).replace(hour=1)
+    return utc + timedelta(hours=2 if start <= utc < end else 1)
+
+
 from io import BytesIO, StringIO
 from pathlib import Path
 
@@ -1903,7 +1920,7 @@ finally:
         if upd:
             txt += f"SCB:s tabeller på sidan uppdaterades {upd[0]}" + (f"–{upd[-1]}" if upd[-1] != upd[0] else "") + ". "
         if times:
-            txt += (f"Appen hämtade data {datetime.fromtimestamp(min(times)):%Y-%m-%d %H:%M}"
+            txt += (f"Appen hämtade data {svensk_tid(min(times)):%Y-%m-%d %H:%M}"
                     " (data sparas i appen i upp till 6 timmar).")
         st.caption(txt)
     if EXPORT:
@@ -1912,7 +1929,7 @@ finally:
                            file_name="statistik_sidan.xlsx", mime=XLSX_MIME, key="dl_alla")
         st.caption("Ett blad per diagram, plus ett blad med källor och förklaringar. Visar den period som är vald i sidopanelen.")
     if st.session_state.get("stale"):
-        lines = [f"- {k}: sparad {datetime.fromtimestamp(t):%Y-%m-%d %H:%M}" for k, (t, _) in
+        lines = [f"- {k}: sparad {svensk_tid(t):%Y-%m-%d %H:%M}" for k, (t, _) in
                  st.session_state["stale"].items()]
         banner.warning("Källan svarar inte just nu. Den här sidan visar **sparad data** från senaste "
                        "lyckade hämtning:\n" + "\n".join(lines))
