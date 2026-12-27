@@ -1881,7 +1881,7 @@ def page_kontroll():
 # Bygglov kommer före påbörjade bostäder och visar vart byggandet är på väg. SCB:s tabell (v1-namn LghHustypKv)
 # hittas via SCB:s sökning i det nya API:et, eftersom TAB-id:t inte är verifierat. Känner du till id:t kan du
 # skriva in det här (kolumnen "Matris" på tabellens sida i Statistikdatabasen), t.ex. BYGGLOV_TAB = "TAB1234".
-BYGGLOV_TAB = None
+BYGGLOV_TAB = "TAB2534"  # bekräftat på tabellens sida i Statistikdatabasen
 BYGGLOV_LABEL = r"Bygglov för nybyggnad, antal lägenheter i bostadshus och fritidshus efter region och hustyp.*Kvartal"
 BYGGLOV_URL = "https://www.statistikdatabasen.scb.se/pxweb/sv/ssd/START__BO__BO0101__BO0101G/"
 
@@ -1914,10 +1914,10 @@ def bygglov_kvartal():
         raise ValueError(f"oväntade variabler i tabell {tab}: {meta['ids']}")
     names = {}
     for code, text in meta["vars"][hus]["values"]:
-        if re.search(r"(?i)flerbostad", text):
-            names[code] = "Flerbostadshus"
-        elif re.search(r"(?i)småhus", text):
+        if re.search(r"(?i)^småhus", text):
             names[code] = "Småhus"
+        elif re.search(r"(?i)flerbostad|specialbostäder", text):  # flerbostadshus exkl. specialbostäder + specialbostäder
+            names[code] = "Flerbostadshus"
     if set(names.values()) != {"Flerbostadshus", "Småhus"}:
         raise ValueError(f"hittade inte både flerbostadshus och småhus i tabell {tab}")
     sels = [px(reg, ["00"], "vs:RegionRiket99"), px(hus, list(names))]
@@ -1925,9 +1925,15 @@ def bygglov_kvartal():
     if metric:
         cands = [(c, t) for c, t in meta["vars"][metric]["values"] if re.search(r"(?i)lägenhet", t)
                  and not re.search(r"(?i)bruttoarea|antal bygglov", t)]
-        if not cands:
-            raise ValueError(f"hittade inget mått för antal lägenheter i tabell {tab}")
-        sels.append(px(metric, [cands[0][0]]))
+        vals = meta["vars"][metric]["values"]
+        if cands:
+            pick = cands[0][0]
+        elif len(vals) == 1:  # tabellen har ett enda mått (antal lägenheter)
+            pick = vals[0][0]
+        else:
+            raise ValueError(f"hittade inget mått för antal lägenheter i tabell {tab}; finns: "
+                             + "; ".join(f"{c}={t}" for c, t in vals))
+        sels.append(px(metric, [pick]))
     raw = _px_download_v2(tab, sels, None)
     raw["serie"] = raw[hus].map(names)
     w = raw.pivot_table(index=tid, columns="serie", values="value", aggfunc="sum").sort_index()
@@ -1946,7 +1952,8 @@ def page_bygglov():
                note="Antal lägenheter i nybyggnadsprojekt som fått bygglov, per kvartal. Fritidshus ingår inte. "
                     "Bygglov ges före byggstart och är därför en indikator på kommande påbörjade bostäder, men inte alla "
                     "bygglov leder till bygge, och tidpunkten varierar. De senaste kvartalen kan vara ofullständiga "
-                    "på grund av eftersläpning i rapporteringen; se SCB:s tabellfotnoter.")
+                    "på grund av eftersläpning i rapporteringen. SCB anger i tabellens fotnot att de senaste fyra kvartalens "
+                    "siffror är underskattade, mest det senaste kvartalet. Flerbostadshus inkluderar specialbostäder.")
     roll = q.rolling(4).sum().dropna()
     roll["Totalt"] = roll.sum(axis=1)
 
