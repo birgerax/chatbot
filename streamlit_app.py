@@ -1761,6 +1761,25 @@ def check_bygglov():
     return dict(rows=int(q.size), latest=str(q.index.max()), issues=[])
 
 
+def check_bolan():
+    issues, rows, latest = [], 0, ""
+    for a in ("nya", "utest"):
+        w = bolaneranta(a)
+        rows += int(w.size)
+        latest = max(latest, str(w.index.max()))
+        miss = [n for n in BOLAN_BIND if n not in w.columns]
+        if miss:
+            issues.append(f"{a}: saknar " + ", ".join(miss))
+    return dict(rows=rows, latest=latest, issues=issues)
+
+
+def check_hyror():
+    a, b = hyres_serie(HYRA_TAB), hyres_serie(HYRESF_TAB)
+    if a.empty or b.empty:
+        raise ValueError("Tomt svar")
+    return dict(rows=len(a) + len(b), latest=str(max(a.index.max(), b.index.max())), issues=[])
+
+
 def check_riksbank():
     idag = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     issues, rows, latest = [], 0, ""
@@ -1826,6 +1845,8 @@ def build_checks():
         ("BIS", "Reala bostadspriser, SE/NO/DK/FI (BIS, reserv FRED)", check_bis),
         ("SCB", "Bygglov för nybyggnad (tabellen hittas via SCB:s sökning)", check_bygglov),
         ("Riksbanken", "Styrränta och statsobligationer", check_riksbank),
+        ("SCB", "Bolåneräntor till hushåll (TAB5783)", check_bolan),
+        ("SCB", "Hyror och hyresförändring (TAB6259, TAB6051)", check_hyror),
         ("KI", "Konfidensindikatorn (matchning på namn)", check_ki_indikator),
         ("KI", "Byggandet (Barboam, frågor 101/201/104/204/102)",
             lambda: check_ki_foretag(["101", "201", "104", "204", "102"], "S",
@@ -2010,6 +2031,7 @@ def riksbank_serie(series, idag):
 
 
 def page_rantor():
+    rantor_bolan()
     st.subheader("Styrränta och statsobligationsräntor", divider=True)
     idag = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     out, fel = {}, []
@@ -2040,6 +2062,149 @@ def page_rantor():
     st.caption("Förändringen avser samma månad året innan.")
 
 
+# ───────────────────────── Bolåneräntor (SCB/Riksbanken) ─────────────────────────
+BOLAN_TAB = "TAB5783"  # Bolåneräntor till hushåll fördelat på räntebindningstid, månad (bekräftat i Statistikdatabasen)
+BOLAN_URL = "https://www.statistikdatabasen.scb.se/pxweb/sv/ssd/START__FM__FM5001__FM5001C/RantaT04N/"
+BOLAN_BIND = {"Samtliga bolån": r"Samtliga lån", "Rörligt (till och med 3 mån)": r"månader \(rörligt\)",
+              "3 mån–1 år": r"Över 3 månader.{1,3}1 år", "1–5 år": r"Över ett till fem år", "Över 5 år": r"Över fem år"}
+
+
+def _roller(meta):
+    """Gissar vilken variabel som är vad i bolånetabellen utifrån värdenas texter (koderna är inte verifierade)."""
+    roller = {}
+    for v in meta["ids"]:
+        texter = " | ".join(t for _, t in meta["vars"][v]["values"][:60])
+        if re.search(r"Samtliga lån", texter):
+            roller[v] = "bind"
+        elif re.search(r"(?i)utestående", texter):
+            roller[v] = "avtal"
+        elif re.search(r"(?i)monetära", texter):
+            roller[v] = "ref"
+        elif re.search(r"(?i)hushåll", texter):
+            roller[v] = "motpart"
+    return roller
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner="Hämtar bolåneräntor från SCB …")
+def bolaneranta(avtal):
+    """Bolåneräntor till hushåll per räntebindningstid, månad. avtal: 'nya' (nya och omförhandlade) eller 'utest'."""
+    meta = v2_meta(BOLAN_TAB)
+    roller = _roller(meta)
+    inv = {r: v for v, r in roller.items()}
+    if set(inv) != {"bind", "avtal", "ref", "motpart"} or not meta["time"]:
+        raise ValueError(f"oväntade variabler i tabell {BOLAN_TAB}: {meta['ids']}")
+    val = lambda k: meta["vars"][inv[k]]["values"]
+    av = [c for c, t in val("avtal") if re.search(r"(?i)nya" if avtal == "nya" else r"(?i)utestående", t)]
+    if not av:
+        raise ValueError("hittade inte vald avtalstyp")
+    ref = min((c for c, _ in val("ref")), key=len)  # den sammanlagda sektorn (kortast kod)
+    codes = {}
+    for namn, rx in BOLAN_BIND.items():
+        hit = next((c for c, t in val("bind") if re.search(rx, t)), None)
+        if hit:
+            codes[hit] = namn
+    if not codes:
+        raise ValueError("hittade inga räntebindningstider")
+    sels = [px(inv["ref"], [ref]), px(inv["motpart"], [val("motpart")[0][0]]), px(inv["avtal"], av[:1]),
+            px(inv["bind"], list(codes))]
+    raw = _px_download_v2(BOLAN_TAB, sels, None)
+    raw["serie"] = raw[inv["bind"]].map(codes)
+    w = raw.pivot_table(index=meta["time"], columns="serie", values="value", aggfunc="mean").sort_index()
+    return w[[n for n in BOLAN_BIND if n in w.columns]]
+
+
+def rantor_bolan():
+    st.subheader("Bolåneräntor till hushåll", divider=True)
+    val = st.radio("Avtal:", ["Nya och omförhandlade avtal", "Utestående avtal"], horizontal=True,
+                   help="Nya och omförhandlade avtal visar ränteläget just nu. Utestående avtal är hela lånestocken och "
+                        "följer med efter.")
+    try:
+        w = bolaneranta("nya" if val.startswith("Nya") else "utest")
+    except (requests.RequestException, ValueError, KeyError) as e:
+        st.error(f"Kunde inte hämta bolåneräntor från SCB: {e}")
+        st.caption("Kör Datakontroll för mer information.")
+        return
+    try:  # styrräntan som referens (Riksbanken; kan misslyckas om anropsgränsen är nådd)
+        w = w.join(riksbank_serie("SECBREPOEFF", datetime.now(timezone.utc).strftime("%Y-%m-%d")).rename("Styrränta"))
+    except (requests.RequestException, ValueError):
+        pass
+    line_chart(w, "Bolåneräntor till hushåll", "SCB (statistikansvarig: Riksbanken) och Riksbanken", BOLAN_URL, window=120,
+               y_suffix=" %", dashed=("Styrränta",), key="bolan",
+               subtitle=f"Procent, genomsnittsränta vid månadens slut · {val.lower()} · senaste utfall: {pretty(w.index[-1])}",
+               note="Genomsnittsränta vid månadens slut på hushållens bolån, efter räntebindningstid. Tabellen är inte "
+                    "officiell statistik enligt SCB:s tabellbeskrivning och statistikansvarig myndighet är Riksbanken. "
+                    "Från januari 2019 ingår bostadskreditinstitut och alternativa investeringsfonder tillsammans med "
+                    "monetära finansinstitut. SCB har reviderat räntor för nya avtal januari 2022–april 2024. "
+                    "Styrräntan (streckad) är Riksbankens, månadens sista observation.")
+    cols = st.columns(min(len(w.columns), 4))
+    for i, col in enumerate(w.columns):
+        s_ = w[col].dropna()
+        if len(s_) > 12:
+            cols[i % len(cols)].metric(f"{col} ({pretty(s_.index[-1])})", f"{sv(s_.iloc[-1], 2)} %",
+                                       f"{sv(s_.iloc[-1] - s_.iloc[-13], 2)} procentenheter", delta_color="off",
+                                       help="Förändring mot samma månad året innan.")
+    st.caption("Förändringen avser samma månad året innan.")
+
+
+# ───────────────────────── Sida: Hyror ─────────────────────────
+HYRA_TAB, HYRESF_TAB = "TAB6259", "TAB6051"  # bekräftade i Statistikdatabasen (BO0406G)
+HYRA_URL = "https://www.statistikdatabasen.scb.se/pxweb/sv/ssd/START__BO__BO0406__BO0406G/"
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner="Hämtar hyror från SCB …")
+def hyres_serie(tab):
+    """Årsserie för riket ur en av hyrestabellerna (första måttet som inte är felmarginal)."""
+    meta = v2_meta(tab)
+    reg, tid = _v2_var(meta, "region"), meta["time"]
+    mv = meta["metric"] or next((v for v in meta["ids"] if re.search(r"(?i)inneh|contents", v)), None)
+    if not tid:
+        raise ValueError(f"hittade ingen tidsvariabel i tabell {tab}")
+    sels = []
+    if mv:
+        c = [c for c, t in meta["vars"][mv]["values"] if not re.search(r"(?i)felmarginal", t)]
+        if not c:
+            raise ValueError(f"hittade inget mått i tabell {tab}")
+        sels.append(px(mv, [c[0]]))
+    if reg and any(c == "00" for c, _ in meta["vars"][reg]["values"]):
+        sels.append(px(reg, ["00"]))
+    raw = _px_download_v2(tab, sels, None)
+    return raw.set_index(tid)["value"].sort_index()
+
+
+def page_hyror():
+    st.subheader("Hyror i bostadslägenheter (hyresrätt)", divider=True)
+    try:
+        hyra, forandring = hyres_serie(HYRA_TAB), hyres_serie(HYRESF_TAB)
+    except (requests.RequestException, ValueError, KeyError) as e:
+        st.error(f"Kunde inte hämta hyror från SCB: {e}")
+        st.caption("Kör Datakontroll för mer information.")
+        return
+    line_chart(pd.DataFrame({"Årshyra per kvm": hyra}), "Genomsnittlig årshyra per kvadratmeter", "SCB", HYRA_URL,
+               window=40, y_suffix=" kr",
+               subtitle=f"Kronor per kvm och år, riket · senaste utfall: {pretty(hyra.dropna().index[-1])}",
+               note="Genomsnittlig årshyra per kvm i hyresrätter, inklusive uppvärmning och vatten men exklusive "
+                    "hushållsel och garage-/bilplats. Löpande priser, ej inflationsjusterat. Urvalsundersökning med "
+                    "felmarginal (95-procentigt konfidensintervall); SCB:s tabell visar den. Värde saknas för 2015.")
+    line_chart(pd.DataFrame({"Hyresförändring": forandring}), "Hyresförändring i hyreslägenheter", "SCB", HYRA_URL,
+               window=40, y_suffix=" %", key="hyresforandring",
+               subtitle=f"Procent, riket · senaste utfall: {pretty(forandring.dropna().index[-1])}",
+               note="Genomsnittlig hyresförändring mellan åren. Mätningen har ändrats över tid: 1969–1980 december till "
+                    "december, 1981–2007 januari till januari, 2008–2015 ny hyra respektive år, och från 2016 skillnaden "
+                    "mellan månadshyran i december året före och den nya hyran. Värde saknas för 1981. Lägenheter med "
+                    "större ombyggnad ingår inte.")
+    st.subheader("Senaste utfall", divider=True)
+    c1, c2 = st.columns(2)
+    h = hyra.dropna()
+    if len(h) > 1:
+        c1.metric(f"Årshyra per kvm ({pretty(h.index[-1])})", f"{sv(h.iloc[-1], 0)} kr",
+                  f"{sv((h.iloc[-1] / h.iloc[-2] - 1) * 100)} %", delta_color="off", help="Förändring mot föregående år.")
+    f = forandring.dropna()
+    if len(f):
+        c2.metric(f"Hyresförändring ({pretty(f.index[-1])})", f"{sv(f.iloc[-1], 1)} %", delta_color="off")
+    st.caption("Hyresförändringen kan avvika något från förändringen i genomsnittlig hyra, eftersom de mäts på olika sätt. "
+               "Hyror för nyproduktion redovisas i en separat SCB-undersökning (Avgifter/hyror för nybyggda lägenheter).")
+
+
 # ───────────────────────── Huvudprogram ─────────────────────────
 # Obs: st.tabs kör koden i ALLA flikar vid varje interaktion. Med en radioknapp
 # körs bara vald sida, vilket gör appen betydligt snabbare.
@@ -2056,6 +2221,7 @@ PAGES = {
     "Eurostat": page_eurostat,
     "Bostadspriser": page_bostadspriser,
     "Räntor": page_rantor,
+    "Hyror": page_hyror,
     "BP": page_bp,
     "Datakontroll": page_kontroll,
 }
@@ -2079,7 +2245,7 @@ st.title("Statistik 📊")
 GROUPS = {
     "Översikt": ["Översikt"],
     "Bostadsbyggande": ["Ny- och ombyggnad", "Bygglov", "Bostadsbestånd", "Hushållens boende", "Investeringar"],
-    "Priser och kostnader": ["Bostadspriser", "Räntor", "BKI", "BP"],
+    "Priser och kostnader": ["Bostadspriser", "Räntor", "Hyror", "BKI", "BP"],
     "Konjunktur och internationellt": ["KI", "Eurostat"],
     "Verktyg": ["Datum", "Datakontroll"],
 }
