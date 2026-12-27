@@ -720,7 +720,7 @@ def uppraekning_text(rolling, adj, info, typ):
             f"(SCB:s genomsnittliga eftersläpning för {info['ar']} kvartal {info['kvartal_fran']}–{info['kvartal_till']}) "
             f"och motsvarar {sv(rolling['Totalt'].iloc[-1], 0)} ej uppräknat mot {sv(adj['Totalt'].iloc[-1], 0)} uppräknat. "
             f"Uppräkningen avser årets rapporterade kvartal sammantaget; det senaste kvartalet ensamt är underskattat "
-            f"betydligt mer (SCB: 20–60 % för påbörjade). Tidigare punkter är ej uppräknade. Faktorn är en uppskattning "
+            f"betydligt mer (SCB: 20–60 % för påbörjade). Tidigare punkter är ej uppräknade (de är därför något underskattade, mindre ju äldre de är). Faktorn är en uppskattning "
             f"och kan avvika från utfallet. Källa för procenttalet: {info['kalla']}."
             + ("" if info.get("automatisk") else " OBS: värdet är inlagt manuellt i koden och kan vara inaktuellt."))
 
@@ -887,7 +887,7 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
         export_df["Uppräknad punkt"] = [""] * (len(export_df) - 1) + [estimate_last]
     EXPORT.append(dict(title=title, subtitle=subtitle, source=source, url=source_url, note=note, df=export_df))
     show_fig(fig, export_df, key, note=note,
-             badge=f"Sista punkten är en uppskattning ({estimate_last})" if estimate_last else None)
+             badge=f"Uppskattning: {estimate_last}" if estimate_last else None)
     return fig
 
 
@@ -1215,7 +1215,7 @@ def page_bygge():
     rolling, adj, info, why = rullande_uppraknad(wide, typ)
     title_r = f"{kind} bostäder (rullande årstal)"
     if adj is not None and ui("uppraekning", UPP_UPP) == UPP_UPP:
-        line_chart(adj, title_r, "SCB och egna beräkningar", src, estimate_last=f"uppräknat {info[typ]:g} %",
+        line_chart(adj, title_r, "SCB och egna beräkningar", src, estimate_last=f"uppräknat med {info[typ]:g} %",
                    subtitle=f"Sista punkten uppräknad med {info[typ]:g} % · senaste utfall: {pretty(adj.index[-1])}",
                    note=uppraekning_text(rolling, adj, info, typ))
         if not info.get("automatisk"):
