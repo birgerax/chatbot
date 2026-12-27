@@ -1780,6 +1780,14 @@ def check_hyror():
     return dict(rows=len(a) + len(b), latest=str(max(a.index.max(), b.index.max())), issues=[])
 
 
+def check_fastighetspriser():
+    a = hyres_serie(FASTPI_TAB)
+    b = hyres_serie(BRF_TAB, r"(?i)medelpris")
+    if a.empty or b.empty:
+        raise ValueError("Tomt svar")
+    return dict(rows=len(a) + len(b), latest=str(a.index.max()), issues=[])
+
+
 def check_riksbank():
     idag = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     issues, rows, latest = [], 0, ""
@@ -1847,6 +1855,7 @@ def build_checks():
         ("Riksbanken", "Styrränta och statsobligationer", check_riksbank),
         ("SCB", "Bolåneräntor till hushåll (TAB5783)", check_bolan),
         ("SCB", "Hyror och hyresförändring (TAB6259, TAB6051)", check_hyror),
+        ("SCB", "Fastighetspriser: småhusindex och bostadsrätter (TAB1150, TAB1151)", check_fastighetspriser),
         ("KI", "Konfidensindikatorn (matchning på namn)", check_ki_indikator),
         ("KI", "Byggandet (Barboam, frågor 101/201/104/204/102)",
             lambda: check_ki_foretag(["101", "201", "104", "204", "102"], "S",
@@ -2152,8 +2161,9 @@ HYRA_URL = "https://www.statistikdatabasen.scb.se/pxweb/sv/ssd/START__BO__BO0406
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner="Hämtar hyror från SCB …")
-def hyres_serie(tab):
-    """Årsserie för riket ur en av hyrestabellerna (första måttet som inte är felmarginal)."""
+def hyres_serie(tab, matt=None):
+    """Serie för riket ur en SCB-tabell med en enda tidsvariabel. matt: regex för önskat mått, annars första
+    måttet som inte är felmarginal."""
     meta = v2_meta(tab)
     reg, tid = _v2_var(meta, "region"), meta["time"]
     mv = meta["metric"] or next((v for v in meta["ids"] if re.search(r"(?i)inneh|contents", v)), None)
@@ -2161,12 +2171,16 @@ def hyres_serie(tab):
         raise ValueError(f"hittade ingen tidsvariabel i tabell {tab}")
     sels = []
     if mv:
-        c = [c for c, t in meta["vars"][mv]["values"] if not re.search(r"(?i)felmarginal", t)]
+        c = [c for c, t in meta["vars"][mv]["values"]
+             if (re.search(matt, t) if matt else not re.search(r"(?i)felmarginal", t))]
         if not c:
-            raise ValueError(f"hittade inget mått i tabell {tab}")
+            raise ValueError(f"hittade inget mått i tabell {tab}: "
+                             + "; ".join(f"{c}={t}" for c, t in meta["vars"][mv]["values"]))
         sels.append(px(mv, [c[0]]))
-    if reg and any(c == "00" for c, _ in meta["vars"][reg]["values"]):
-        sels.append(px(reg, ["00"]))
+    if reg:
+        riket = next((c for c, t in meta["vars"][reg]["values"] if c == "00" or re.fullmatch(r"(?i)riket", t.strip())), None)
+        if riket:
+            sels.append(px(reg, [riket]))
     raw = _px_download_v2(tab, sels, None)
     return raw.set_index(tid)["value"].sort_index()
 
@@ -2205,6 +2219,60 @@ def page_hyror():
                "Hyror för nyproduktion redovisas i en separat SCB-undersökning (Avgifter/hyror för nybyggda lägenheter).")
 
 
+# ───────────────────────── Sida: Fastighetspriser ─────────────────────────
+FASTPI_TAB, BRF_TAB = "TAB1150", "TAB1151"  # bekräftade i Statistikdatabasen (BO0501A resp. BO0501C)
+FASTPRIS_URL = "https://www.statistikdatabasen.scb.se/pxweb/sv/ssd/START__BO__BO0501/"
+
+
+def page_fastighetspriser():
+    st.subheader("Småhuspriser (SCB:s fastighetsprisindex)", divider=True)
+    try:
+        idx = hyres_serie(FASTPI_TAB).dropna()
+    except (requests.RequestException, ValueError, KeyError) as e:
+        st.error(f"Kunde inte hämta fastighetsprisindex från SCB: {e}")
+        st.caption("Kör Datakontroll för mer information.")
+        return
+    w = pd.DataFrame({"Permanenta småhus": idx})
+    line_chart(w, "Fastighetsprisindex för permanenta småhus", "SCB", FASTPRIS_URL + "BO0501A/", window=80,
+               subtitle=f"Index, 1981 = 100, riket · senaste utfall: {pretty(w.index[-1])}",
+               note="SCB:s officiella fastighetsprisindex för permanenta småhus på riksnivå, löpande priser (ej "
+                    "inflationsjusterat). Priserna redovisas efter tidpunkten på köpebrevet, det vill säga när köparen "
+                    "blir ny formell ägare. Uppgifterna från 2026 är preliminära. Reala priser jämfört med andra länder "
+                    "finns på sidan Bostadspriser.")
+    line_chart(yoy(w, 4).dropna(), "Fastighetsprisindex för permanenta småhus, årlig förändring", "SCB och egna beräkningar",
+               FASTPRIS_URL + "BO0501A/", window=80, y_suffix=" %", key="fastpi_yoy",
+               subtitle="Procent, jämfört med samma kvartal året innan")
+    st.markdown(":orange[**Preliminärt – uppgifterna från 2026 kan revideras**]")
+    c1, c2 = st.columns(2)
+    if len(idx) > 4:
+        c1.metric(f"Index ({pretty(idx.index[-1])})", sv(idx.iloc[-1], 0),
+                  f"{sv((idx.iloc[-1] / idx.iloc[-2] - 1) * 100)} % mot föregående kvartal", delta_color="off")
+        c2.metric("Förändring mot samma kvartal året innan", f"{sv((idx.iloc[-1] / idx.iloc[-5] - 1) * 100)} %",
+                  delta_color="off")
+
+    st.subheader("Bostadsrätter: försäljningspriser", divider=True)
+    try:
+        brf = pd.DataFrame({"Medelpris": hyres_serie(BRF_TAB, r"(?i)medelpris"),
+                            "Medianpris": hyres_serie(BRF_TAB, r"(?i)medianpris")}).dropna(how="all")
+    except (requests.RequestException, ValueError, KeyError) as e:
+        st.error(f"Kunde inte hämta bostadsrättspriser från SCB: {e}")
+        return
+    line_chart(brf, "Försäljningspriser för bostadsrätter", "SCB", FASTPRIS_URL + "BO0501C/", window=30, y_suffix=" tkr",
+               subtitle=f"Tusentals kronor, riket, per år · senaste utfall: {pretty(brf.index[-1])}",
+               note="Medel- och medianpris för sålda bostadsrätter (begagnatmarknaden, hela lägenheter som sålts av "
+                    "fysiska personer, upp till 20 miljoner kronor). Nyproduktion ingår inte. SCB varnar i tabellens "
+                    "fotnot för att det är vanskligt att dra slutsatser om prisutvecklingen av medel- eller medianpris, "
+                    "eftersom måtten inte tar hänsyn till storlek, läge eller andra faktorer. Tabellen är inte officiell "
+                    "statistik, och senaste årets uppgifter är preliminära.")
+    b = brf["Medelpris"].dropna()
+    if len(b) > 1:
+        st.metric(f"Medelpris, bostadsrätt ({pretty(b.index[-1])})", f"{sv(b.iloc[-1], 0)} tkr",
+                  f"{sv((b.iloc[-1] / b.iloc[-2] - 1) * 100)} % mot föregående år", delta_color="off")
+    st.caption("Priserna är i löpande priser. Eftersom SCB avråder från att tolka prisutveckling direkt ur medelpriset "
+               "bör förändringen läsas som en beskrivning av genomsnittet av sålda bostadsrätter, inte som prisutveckling "
+               "för en jämförbar bostad.")
+
+
 # ───────────────────────── Huvudprogram ─────────────────────────
 # Obs: st.tabs kör koden i ALLA flikar vid varje interaktion. Med en radioknapp
 # körs bara vald sida, vilket gör appen betydligt snabbare.
@@ -2220,6 +2288,7 @@ PAGES = {
     "Bygglov": page_bygglov,
     "Eurostat": page_eurostat,
     "Bostadspriser": page_bostadspriser,
+    "Fastighetspriser": page_fastighetspriser,
     "Räntor": page_rantor,
     "Hyror": page_hyror,
     "BP": page_bp,
@@ -2245,7 +2314,7 @@ st.title("Statistik 📊")
 GROUPS = {
     "Översikt": ["Översikt"],
     "Bostadsbyggande": ["Ny- och ombyggnad", "Bygglov", "Bostadsbestånd", "Hushållens boende", "Investeringar"],
-    "Priser och kostnader": ["Bostadspriser", "Räntor", "Hyror", "BKI", "BP"],
+    "Priser och kostnader": ["Bostadspriser", "Fastighetspriser", "Räntor", "Hyror", "BKI", "BP"],
     "Konjunktur och internationellt": ["KI", "Eurostat"],
     "Verktyg": ["Datum", "Datakontroll"],
 }
