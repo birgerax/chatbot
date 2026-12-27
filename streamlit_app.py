@@ -725,6 +725,44 @@ def uppraekning_text(rolling, adj, info, typ):
             + ("" if info.get("automatisk") else " OBS: värdet är inlagt manuellt i koden och kan vara inaktuellt."))
 
 
+def ytd_metrics(wide, typ):
+    """Nyckeltal för påbörjade/färdigställda: årets hittills rapporterade kvartal mot samma kvartal året innan.
+    Eftersläpningen gäller årets alla rapporterade kvartal, inte bara det sista, och SCB:s faktor avser summan.
+    Därför jämförs summan (uppräknad om valt och möjligt) i stället för ett enskilt kvartal."""
+    last = wide.index[-1]
+    year, qn = int(last[:4]), int(last[-1])
+
+    def ytd(y):
+        idx = [t for t in wide.index if t.startswith(str(y)) and int(t[-1]) <= qn]
+        return wide.loc[idx].sum() if len(idx) == qn else None
+
+    cur, prev = ytd(year), ytd(year - 1)
+    if cur is None or prev is None:
+        metrics(wide, decimals=0, preliminary_last=True)
+        return
+    info, why = uppraekning_for(list(wide.index))
+    adjusted = info is not None and ui("uppraekning", UPP_UPP) == UPP_UPP
+    if adjusted:
+        cur = cur * (1 + info[typ] / 100)
+    per = f"Q1–Q{qn}"
+    st.subheader("Senaste utfall", divider=True)
+    st.markdown(":orange[**Preliminärt – årets siffror är ännu ofullständiga**]")
+    if adjusted:
+        st.caption(f"Visar {per} {year} uppräknat med {info[typ]:g} % (SCB:s faktor, gäller summan av årets rapporterade "
+                   f"kvartal) mot {per} {year - 1}. Eftersläpningen finns i alla årets rapporterade kvartal, mest i det "
+                   "senaste, så enskilda kvartal jämförs inte. Uppräkningen är en uppskattning.")
+    else:
+        reason = why or "ej uppräknat valt i sidopanelen"
+        st.caption(f"Visar {per} {year} mot {per} {year - 1}, ej uppräknat ({reason}). Årets siffror är underskattade "
+                   f"på grund av eftersläpning, så förändringen blir lägre än den verkliga. Tolka med försiktighet.")
+    cols = st.columns(2)
+    for c, col in zip(cols, ["Flerbostadshus", "Småhus"]):
+        c.metric(f"{col} ({per} {year}{', uppräknat' if adjusted else ''})", sv(cur[col], 0),
+                 f"{sv((cur[col] / prev[col] - 1) * 100)} %")
+        c.caption(f"{per} {year - 1}: {sv(prev[col], 0)} · senaste kvartalet {pretty(last)} ensamt: "
+                  f"{sv(wide[col].iloc[-1], 0)} (ofullständigt)")
+
+
 def ui(name, default):
     """Värde från reglagen i sidopanelen (utseende)."""
     return st.session_state.get(name, default)
@@ -872,7 +910,7 @@ def metrics(wide, cols=None, pct=True, decimals=1, preliminary_last=False):
         st.caption(f"Senaste kvartalet ({pretty(wide.index[-1])}) är ofullständigt på grund av eftersläpning i "
                    f"rapporteringen och jämförs därför inte. Förändringen gäller {pretty(wide.index[-2])} mot samma "
                    f"kvartal året innan ({pretty(wide.index[-6]) if len(wide) >= 6 else 'saknas'}). "
-                   "Värdena är ej uppräknade.")
+                   "Värdena är ej uppräknade, och även det kvartalet kan vara något underskattat.")
     for ui, col in zip(st.columns(max(len(cols), 1)), cols):
         s = wide[col].dropna()
         if preliminary_last:
@@ -1172,9 +1210,8 @@ def page_bygge():
             .rename(columns={"FLERBO": "Flerbostadshus", "SMÅHUS": "Småhus"}))
 
     line_chart(wide, f"{kind} bostäder per kvartal (ej uppräknat)", "SCB", src)
-    metrics(wide, decimals=0, preliminary_last=True)
-
     typ = "paborjade" if kind == "Påbörjade" else "fardigstallda"
+    ytd_metrics(wide, typ)
     rolling, adj, info, why = rullande_uppraknad(wide, typ)
     title_r = f"{kind} bostäder (rullande årstal)"
     if adj is not None and ui("uppraekning", UPP_UPP) == UPP_UPP:
