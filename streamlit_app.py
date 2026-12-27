@@ -194,7 +194,10 @@ def _px_download_v2(tab, selections, names=None):
         r = post([{k: v for k, v in s.items() if k != "codelist"} for s in sel])
     if not r.ok:
         raise requests.HTTPError(f"{r.status_code} {r.reason} – {r.text.strip()[:200]}", response=r)
-    return _jsonstat_to_df(json.loads(r.content.decode("utf-8-sig")), names)
+    js = json.loads(r.content.decode("utf-8-sig"))
+    df = _jsonstat_to_df(js, names)
+    df.attrs["scb_uppdaterad"] = str(js.get("updated") or "")[:10]  # när SCB senast uppdaterade tabellen
+    return df
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner="Hämtar data …")
@@ -202,14 +205,17 @@ def _px_download(url, selections, names=None):
     """SCB-tabeller hämtas från det nya API:et (v2); det gamla (v1) används bara som reserv så länge det finns."""
     tab = scb_table_id(url)
     if not tab:
-        return _px_download_v1(url, selections, names)
-    try:
-        return _px_download_v2(tab, selections, names)
-    except Exception as e2:
+        df = _px_download_v1(url, selections, names)
+    else:
         try:
-            return _px_download_v1(url, selections, names)
-        except Exception as e1:
-            raise requests.HTTPError(f"SCB v2: {e2} | v1: {e1}") from e1
+            df = _px_download_v2(tab, selections, names)
+        except Exception as e2:
+            try:
+                df = _px_download_v1(url, selections, names)
+            except Exception as e1:
+                raise requests.HTTPError(f"SCB v2: {e2} | v1: {e1}") from e1
+    df.attrs["hamtad"] = time.time()  # när appen hämtade data (cachen gäller i upp till 6 timmar)
+    return df
 
 
 def _px_post(url, selections):
@@ -284,6 +290,8 @@ def px_fetch(url, selections, names=None):
             raise
         return old
     snapshot_save(path, df)
+    st.session_state.setdefault("fetched", []).append(
+        (url.rstrip("/").split("/")[-1], df.attrs.get("hamtad"), df.attrs.get("scb_uppdaterad")))
     return df
 
 
@@ -579,11 +587,21 @@ def plot(fig, key):
         st.plotly_chart(fig, config=PLOT_CONFIG, use_container_width=False, key=f"plot_{key}")
 
 
-def show_fig(fig, df, key, note=None):
-    """Visa en figur och erbjud nedladdning av figur och data."""
+def show_fig(fig, df, key, note=None, badge=None):
+    """Visa en figur och erbjud nedladdning av figur och data.
+    badge: kort markering ovanför diagrammet (t.ex. att sista punkten är en uppskattning).
+    Långa förklaringar kortas till första meningen; hela texten ligger i en hopfälld ruta."""
+    if badge:
+        st.markdown(f":orange[**{badge}**]")
     plot(fig, key)
     if note:
-        st.caption(f"ℹ️ {note}")
+        first, sep, rest = note.partition(". ")
+        if len(note) > 260 and sep:
+            st.caption(f"ℹ️ {first}.")
+            with st.expander("Så räknas det / mer om siffrorna"):
+                st.write(note)
+        else:
+            st.caption(f"ℹ️ {note}")
     download_buttons(fig, df, key)
 
 
@@ -830,7 +848,8 @@ def line_chart(wide, title, source, source_url, subtitle=None, colors=None, widt
     if estimate_last:
         export_df["Uppräknad punkt"] = [""] * (len(export_df) - 1) + [estimate_last]
     EXPORT.append(dict(title=title, subtitle=subtitle, source=source, url=source_url, note=note, df=export_df))
-    show_fig(fig, export_df, key, note=note)
+    show_fig(fig, export_df, key, note=note,
+             badge=f"Sista punkten är en uppskattning ({estimate_last})" if estimate_last else None)
     return fig
 
 
@@ -849,6 +868,7 @@ def metrics(wide, cols=None, pct=True, decimals=1, preliminary_last=False):
     cols = cols or list(wide.columns)
     st.subheader("Senaste utfall", divider=True)
     if preliminary_last:
+        st.markdown(":orange[**Preliminärt senaste kvartal**]")
         st.caption(f"Senaste kvartalet ({pretty(wide.index[-1])}) är ofullständigt på grund av eftersläpning i "
                    f"rapporteringen och jämförs därför inte. Förändringen gäller {pretty(wide.index[-2])} mot samma "
                    f"kvartal året innan ({pretty(wide.index[-6]) if len(wide) >= 6 else 'saknas'}). "
@@ -1813,7 +1833,20 @@ with st.sidebar:
     st.radio("Legend", [LEGEND_AUTO, LEGEND_BELOW, LEGEND_RIGHT], key="chart_legend")
 
 st.title("Statistik 📊")
-page = st.radio("Sida", list(PAGES), horizontal=True, label_visibility="collapsed")
+GROUPS = {
+    "Översikt": ["Översikt"],
+    "Bostadsbyggande": ["Ny- och ombyggnad", "Bostadsbestånd", "Hushållens boende", "Investeringar"],
+    "Priser och kostnader": ["Bostadspriser", "BKI", "BP"],
+    "Konjunktur och internationellt": ["KI", "Eurostat"],
+    "Verktyg": ["Datum", "Datakontroll"],
+}
+assert sorted(p for v in GROUPS.values() for p in v) == sorted(PAGES), "Sidorna måste finnas i exakt en grupp"
+group = st.radio("Område", list(GROUPS), horizontal=True, label_visibility="collapsed", key="grupp")
+if len(GROUPS[group]) > 1:
+    page = st.radio("Sida", GROUPS[group], horizontal=True, label_visibility="collapsed", key=f"sida_{group}")
+else:
+    page = GROUPS[group][0]
+st.session_state["fetched"] = []  # fylls på av hämtningar (för "Senast uppdaterat")
 st.session_state["stale"] = {}   # fylls på av hämtningar som föll tillbaka på sparad data
 banner = st.empty()
 try:
@@ -1825,6 +1858,17 @@ except requests.RequestException as e:
         st.caption("Serverns svar (kan visa vad som är fel i anropet):")
         st.code(resp.text[:600] or "(tomt svar)")
 finally:
+    fetched = st.session_state.get("fetched") or []
+    if fetched:
+        times = [t for _, t, _ in fetched if t]
+        upd = sorted({u for _, _, u in fetched if u})
+        txt = "**Senast uppdaterat:** "
+        if upd:
+            txt += f"SCB:s tabeller på sidan uppdaterades {upd[0]}" + (f"–{upd[-1]}" if upd[-1] != upd[0] else "") + ". "
+        if times:
+            txt += (f"Appen hämtade data {datetime.fromtimestamp(min(times)):%Y-%m-%d %H:%M}"
+                    " (data sparas i appen i upp till 6 timmar).")
+        st.caption(txt)
     if EXPORT:
         st.divider()
         st.download_button("📥 Hämta alla diagram på sidan (Excel)", export_workbook(),
