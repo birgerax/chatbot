@@ -1754,6 +1754,28 @@ def check_bis():
     return dict(rows=int(w.size), latest=str(w.index.max()), issues=issues)
 
 
+def check_bygglov():
+    q = bygglov_kvartal()
+    if q.empty:
+        raise ValueError("Tomt svar")
+    return dict(rows=int(q.size), latest=str(q.index.max()), issues=[])
+
+
+def check_riksbank():
+    idag = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    issues, rows, latest = [], 0, ""
+    for code, name in RIKSBANK_SERIES.items():
+        try:
+            sr = riksbank_serie(code, idag)
+            rows += len(sr)
+            latest = max(latest, str(sr.index.max()))
+        except Exception as e:
+            issues.append(f"{name}: {str(e)[:100]}")
+    if rows == 0:
+        raise ValueError("; ".join(issues) or "inga serier")
+    return dict(rows=rows, latest=latest, issues=issues)
+
+
 def build_checks():
     reg = px("Region", ["00"], "vs:RegionRiket99")
     boende = ["SMAG", "SMBO", "SMHY0", "FBBO", "FBHY0", "SPBO", "OB"]
@@ -1802,6 +1824,8 @@ def build_checks():
             [px("Kon", ["1+2"]), px("ContentsCode", ["000000LV"])], ("Kon", "Tid"))),
         ("SCB", "Uppräkning av påbörjade/färdigställda (SCB:s översiktstabell)", check_uppraekning),
         ("BIS", "Reala bostadspriser, SE/NO/DK/FI (BIS, reserv FRED)", check_bis),
+        ("SCB", "Bygglov för nybyggnad (tabellen hittas via SCB:s sökning)", check_bygglov),
+        ("Riksbanken", "Styrränta och statsobligationer", check_riksbank),
         ("KI", "Konfidensindikatorn (matchning på namn)", check_ki_indikator),
         ("KI", "Byggandet (Barboam, frågor 101/201/104/204/102)",
             lambda: check_ki_foretag(["101", "201", "104", "204", "102"], "S",
@@ -1853,6 +1877,162 @@ def page_kontroll():
                        mime=XLSX_MIME, key="dl_kontroll")
 
 
+# ───────────────────────── Sida: Bygglov ─────────────────────────
+# Bygglov kommer före påbörjade bostäder och visar vart byggandet är på väg. SCB:s tabell (v1-namn LghHustypKv)
+# hittas via SCB:s sökning i det nya API:et, eftersom TAB-id:t inte är verifierat. Känner du till id:t kan du
+# skriva in det här (kolumnen "Matris" på tabellens sida i Statistikdatabasen), t.ex. BYGGLOV_TAB = "TAB1234".
+BYGGLOV_TAB = None
+BYGGLOV_LABEL = r"Bygglov för nybyggnad, antal lägenheter i bostadshus och fritidshus efter region och hustyp.*Kvartal"
+BYGGLOV_URL = "https://www.statistikdatabasen.scb.se/pxweb/sv/ssd/START__BO__BO0101__BO0101G/"
+
+
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def v2_find_table(label_regex, query):
+    """Hittar en SCB-tabell (TAB-id) via SCB:s sökning på tabellens namn."""
+    r = _scb_call(requests.get, f"{SCB_V2}/tables", params={"lang": "sv", "query": query, "pageSize": 100})
+    if not r.ok:
+        raise requests.HTTPError(f"{r.status_code} {r.reason} – {r.text.strip()[:200]}", response=r)
+    tables = r.json().get("tables", [])
+    for t in tables:
+        if re.search(label_regex, t.get("label", "")):
+            return t["id"]
+    raise ValueError(f"hittade ingen SCB-tabell som matchar sökningen '{query}' ({len(tables)} träffar)")
+
+
+def _v2_var(meta, wanted):
+    """Variabelns id i en v2-tabell, oavsett hur den stavas (t.ex. Region, Hustyp)."""
+    return next((v for v in meta["ids"] if wanted.lower() in v.lower()), None)
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner="Hämtar bygglov från SCB …")
+def bygglov_kvartal():
+    """Bygglov för nybyggnad: antal lägenheter per kvartal, riket, flerbostadshus och småhus."""
+    tab = BYGGLOV_TAB or v2_find_table(BYGGLOV_LABEL, "Bygglov för nybyggnad antal lägenheter")
+    meta = v2_meta(tab)
+    reg, hus, tid = _v2_var(meta, "region"), _v2_var(meta, "hustyp"), meta["time"]
+    if not (reg and hus and tid):
+        raise ValueError(f"oväntade variabler i tabell {tab}: {meta['ids']}")
+    names = {}
+    for code, text in meta["vars"][hus]["values"]:
+        if re.search(r"(?i)flerbostad", text):
+            names[code] = "Flerbostadshus"
+        elif re.search(r"(?i)småhus", text):
+            names[code] = "Småhus"
+    if set(names.values()) != {"Flerbostadshus", "Småhus"}:
+        raise ValueError(f"hittade inte både flerbostadshus och småhus i tabell {tab}")
+    sels = [px(reg, ["00"], "vs:RegionRiket99"), px(hus, list(names))]
+    metric = meta["metric"]
+    if metric:
+        cands = [(c, t) for c, t in meta["vars"][metric]["values"] if re.search(r"(?i)lägenhet", t)
+                 and not re.search(r"(?i)bruttoarea|antal bygglov", t)]
+        if not cands:
+            raise ValueError(f"hittade inget mått för antal lägenheter i tabell {tab}")
+        sels.append(px(metric, [cands[0][0]]))
+    raw = _px_download_v2(tab, sels, None)
+    raw["serie"] = raw[hus].map(names)
+    w = raw.pivot_table(index=tid, columns="serie", values="value", aggfunc="sum").sort_index()
+    return w[["Flerbostadshus", "Småhus"]]
+
+
+def page_bygglov():
+    st.subheader("Bygglov för nybyggnad av bostäder", divider=True)
+    try:
+        q = bygglov_kvartal()
+    except (requests.RequestException, ValueError, KeyError) as e:
+        st.error(f"Kunde inte hämta bygglov från SCB: {e}")
+        st.caption("Kör Datakontroll för mer information. Du kan också skriva in tabellens TAB-id i koden (BYGGLOV_TAB).")
+        return
+    line_chart(q, "Bygglov för nybyggnad, lägenheter per kvartal (ej uppräknat)", "SCB", BYGGLOV_URL, window=40,
+               note="Antal lägenheter i nybyggnadsprojekt som fått bygglov, per kvartal. Fritidshus ingår inte. "
+                    "Bygglov ges före byggstart och är därför en indikator på kommande påbörjade bostäder, men inte alla "
+                    "bygglov leder till bygge, och tidpunkten varierar. De senaste kvartalen kan vara ofullständiga "
+                    "på grund av eftersläpning i rapporteringen; se SCB:s tabellfotnoter.")
+    roll = q.rolling(4).sum().dropna()
+    roll["Totalt"] = roll.sum(axis=1)
+
+    # Jämförelse med påbörjade och färdigställda (samma tabell som sidan Ny- och ombyggnad)
+    raw = px_fetch(SCB_API + "BO/BO0101/BO0101C/LagenhetNyKv16",
+                   [px("Region", ["00"], "vs:RegionRiket99"), px("Hustyp", ["FLERBO", "SMÅHUS"]),
+                    px("ContentsCode", ["BO0101A4", "BO0101A3"])], names=("Region", "Hustyp", "Tid"))
+    pab = raw.pivot(index="Tid", columns="Hustyp", values="BO0101A4").sum(axis=1).rolling(4).sum()
+    fard = raw.pivot(index="Tid", columns="Hustyp", values="BO0101A3").sum(axis=1).rolling(4).sum()
+    comp = pd.DataFrame({"Bygglov": roll["Totalt"], "Påbörjade": pab, "Färdigställda": fard}).dropna()
+    line_chart(comp, "Bygglov, påbörjade och färdigställda lägenheter (rullande årstal)", "SCB och egna beräkningar",
+               BYGGLOV_URL, window=60, key="bygglov_jmf",
+               subtitle=f"Summa av fyra kvartal, ej uppräknat · senaste utfall: {pretty(comp.index[-1])}",
+               note="Rullande årstal = summan av de fyra senaste kvartalen. Serierna är ej uppräknade för eftersläpning, så "
+                    "den sista delen av alla tre är underskattad. Bygglov, påbörjade och färdigställda avser olika "
+                    "steg i processen och följer inte varandra kvartal för kvartal.")
+    st.subheader("Senaste utfall (rullande årstal)", divider=True)
+    st.markdown(":orange[**Preliminärt – senaste kvartalen är ofullständiga**]")
+    cols = st.columns(3)
+    for c, col in zip(cols, comp.columns):
+        s_ = comp[col]
+        if len(s_) > 4:
+            c.metric(f"{col} ({pretty(s_.index[-1])})", sv(s_.iloc[-1], 0), f"{sv((s_.iloc[-1] / s_.iloc[-5] - 1) * 100)} %",
+                     delta_color="off", help="Förändring mot samma tidpunkt året innan, ej uppräknade värden.")
+    st.caption("Förändringen jämför det senaste rullande årstalet med samma tidpunkt året innan. Eftersom de senaste "
+               "kvartalen är underskattade blir förändringen lägre än den verkliga. Uppräknade värden för påbörjade och "
+               "färdigställda finns på sidan Ny- och ombyggnad.")
+
+
+# ───────────────────────── Sida: Räntor ─────────────────────────
+RIKSBANK_API = "https://api.riksbank.se/swea/v1/Observations"
+RIKSBANK_URL = "https://www.riksbank.se/sv/statistik/rantor-och-valutakurser/"
+RIKSBANK_SERIES = {"SECBREPOEFF": "Styrränta", "SEGVB2YC": "Statsobligation 2 år", "SEGVB10YC": "Statsobligation 10 år"}
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def riksbank_serie(series, idag):
+    """Daglig serie från Riksbankens öppna API (ingen nyckel; max 5 anrop/minut och 1 000/dygn per IP).
+    Returnerar månadens sista observation. `idag` finns bara för att cachen ska förnyas dagligen."""
+    r = None
+    for attempt in range(3):
+        r = requests.get(f"{RIKSBANK_API}/{series}/2000-01-01/{idag}", timeout=TIMEOUT)
+        if r.status_code != 429:
+            break
+        time.sleep(15 * (attempt + 1))
+    r.raise_for_status()
+    df = pd.DataFrame(r.json())
+    if df.empty:
+        raise ValueError(f"tomt svar för {series}")
+    df["date"] = pd.to_datetime(df["date"])
+    sr = df.set_index("date")["value"].astype(float).sort_index().resample("MS").last().dropna()
+    sr.index = [f"{d.year}M{d.month:02d}" for d in sr.index]
+    return sr
+
+
+def page_rantor():
+    st.subheader("Styrränta och statsobligationsräntor", divider=True)
+    idag = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    out, fel = {}, []
+    for code, name in RIKSBANK_SERIES.items():
+        try:
+            out[name] = riksbank_serie(code, idag)
+        except (requests.RequestException, ValueError) as e:
+            fel.append(f"{name}: {str(e)[:120]}")
+    if fel:
+        st.warning("Kunde inte hämta alla serier från Riksbanken (högst 5 anrop per minut tillåts utan nyckel; "
+                   "vänta en minut och ladda om): " + "; ".join(fel))
+    if not out:
+        return
+    w = pd.DataFrame(out)
+    line_chart(w, "Styrränta och statsobligationsräntor", "Sveriges Riksbank", RIKSBANK_URL, window=120, y_suffix=" %",
+               subtitle=f"Procent, månadens sista observation · senaste utfall: {pretty(w.index[-1])}",
+               note="Riksbankens styrränta och räntan på svenska statsobligationer (2 och 10 år), månadens sista "
+                    "observation. Styrräntan påverkar rörliga bolåneräntor, och långa räntor påverkar finansierings-"
+                    "kostnader för byggande och fastigheter. Bolåneräntor till hushåll ingår inte här.")
+    st.subheader("Senaste utfall", divider=True)
+    cols = st.columns(len(w.columns))
+    for c, col in zip(cols, w.columns):
+        s_ = w[col].dropna()
+        if len(s_) > 12:
+            c.metric(f"{col} ({pretty(s_.index[-1])})", f"{sv(s_.iloc[-1], 2)} %",
+                     f"{sv(s_.iloc[-1] - s_.iloc[-13], 2)} procentenheter", delta_color="off",
+                     help="Förändring mot samma månad året innan.")
+    st.caption("Förändringen avser samma månad året innan.")
+
+
 # ───────────────────────── Huvudprogram ─────────────────────────
 # Obs: st.tabs kör koden i ALLA flikar vid varje interaktion. Med en radioknapp
 # körs bara vald sida, vilket gör appen betydligt snabbare.
@@ -1865,8 +2045,10 @@ PAGES = {
     "KI": page_ki,
     "Investeringar": page_invest,
     "Ny- och ombyggnad": page_bygge,
+    "Bygglov": page_bygglov,
     "Eurostat": page_eurostat,
     "Bostadspriser": page_bostadspriser,
+    "Räntor": page_rantor,
     "BP": page_bp,
     "Datakontroll": page_kontroll,
 }
@@ -1889,8 +2071,8 @@ with st.sidebar:
 st.title("Statistik 📊")
 GROUPS = {
     "Översikt": ["Översikt"],
-    "Bostadsbyggande": ["Ny- och ombyggnad", "Bostadsbestånd", "Hushållens boende", "Investeringar"],
-    "Priser och kostnader": ["Bostadspriser", "BKI", "BP"],
+    "Bostadsbyggande": ["Ny- och ombyggnad", "Bygglov", "Bostadsbestånd", "Hushållens boende", "Investeringar"],
+    "Priser och kostnader": ["Bostadspriser", "Räntor", "BKI", "BP"],
     "Konjunktur och internationellt": ["KI", "Eurostat"],
     "Verktyg": ["Datum", "Datakontroll"],
 }
