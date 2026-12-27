@@ -1489,13 +1489,27 @@ def to_year(q):
     return q.groupby(y).sum(min_count=1), q.groupby(y).size()
 
 
-def kpi_query():
-    """KPI-årsmedeltal (basår 1980). Tabellen uppdateras inte efter 2025 (SCB bytte basår till 2020 från 2026).
-    "Alla perioder" gav 400 Bad Request, så åren listas uttryckligen, som i originalet, och filtreras
-    mot de år tabellen faktiskt innehåller."""
-    url = SCB_API + "PR/PR0101/PR0101L/KPIFastAmed"
-    sel, _ = px_filter(url, [px("Tid", [str(y) for y in range(2000, 2031)])])
-    return url, sel
+KPI_TAB = "TAB6792"  # Ombasade serier för fastställda KPI-tal, månad (bekräftad i Statistikdatabasen)
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner="Hämtar KPI från SCB …")
+def kpi_arsmedel():
+    """KPI-årsmedeltal (1980=100) från SCB:s ombasade serie, som fortsätter efter basårsbytet 2026
+    (2020=100 ombasat till 1980=100). Bara år med alla tolv månader tas med."""
+    meta = v2_meta(KPI_TAB)
+    tid = meta["time"]
+    mv = meta["metric"] or next((v for v in meta["ids"] if re.search(r"(?i)inneh|contents", v)), None)
+    if not (tid and mv):
+        raise ValueError(f"oväntade variabler i tabell {KPI_TAB}: {meta['ids']}")
+    c = [c for c, t in meta["vars"][mv]["values"] if re.search(r"2020=100 ombasat till 1980=100", t)]
+    if not c:
+        raise ValueError("hittade inte serien '2020=100 ombasat till 1980=100'")
+    raw = _px_download_v2(KPI_TAB, [px(mv, [c[0]])], None)
+    m = raw.set_index(tid)["value"].dropna().sort_index()
+    g = m.groupby(m.index.str[:4])
+    out = g.mean()[g.count() == 12]
+    out.name = "KPI"
+    return out
 
 
 def page_bp():
@@ -1511,10 +1525,8 @@ def page_bp():
                  names=("Region", "BruttoNetto", "Tid"))
     prices = p.set_index("Tid")[list(codes)].rename(columns=codes).sort_index().loc["2000":]
     try:
-        kpi_url, kpi_sel = kpi_query()
-        kpi = (px_fetch(kpi_url, kpi_sel, names=("Tid",))
-               .set_index("Tid")["value"].rename("KPI").sort_index().loc["2000":])
-    except requests.RequestException as e:  # KPI ska inte stoppa resten av sidan (tabell 3.3 behöver den inte)
+        kpi = kpi_arsmedel().loc["2000":]
+    except (requests.RequestException, ValueError, KeyError) as e:  # KPI ska inte stoppa resten av sidan (tabell 3.3 behöver den inte)
         st.warning(f"KPI kunde inte hämtas, så indexdiagrammet visar bara produktionspriserna. ({e})")
         kpi = pd.Series(dtype=float, name="KPI")
     both = prices.join(kpi, how="left") if not kpi.empty else prices
@@ -1780,6 +1792,20 @@ def check_hyror():
     return dict(rows=len(a) + len(b), latest=str(max(a.index.max(), b.index.max())), issues=[])
 
 
+def check_hushall():
+    a = hyres_serie(HUSHALL_TAB, r"(?i)^antal hushåll")
+    if a.dropna().empty:
+        raise ValueError("Tomt svar")
+    return dict(rows=len(a), latest=str(a.dropna().index.max()), issues=[])
+
+
+def check_kpi():
+    k = kpi_arsmedel()
+    if k.empty:
+        raise ValueError("Tomt svar")
+    return dict(rows=len(k), latest=str(k.index.max()), issues=[])
+
+
 def check_fastighetspriser():
     a = hyres_serie(FASTPI_TAB)
     b = hyres_serie(BRF_TAB, r"(?i)medelpris")
@@ -1845,8 +1871,8 @@ def build_checks():
                      [px("Region", ["00"]), px("BruttoNetto", ["2"]),
                       px("ContentsCode", ["000003I4", "000003I2", "000003I6"]), px("Tid")],
                      ("Region", "BruttoNetto", "Tid"))),
-        ("SCB", "KPI, fastställda årsmedeltal (KPIFastAmed; uppdateras ej efter 2025)",
-            lambda: check_px(*kpi_query(), ("Tid",))),
+        ("SCB", "KPI, fastställda tal, ombasat till 1980=100 (TAB6792)", check_kpi),
+        ("SCB", "Antal hushåll (TAB4374)", check_hushall),
         ("SCB", "Folkmängd (BefUtvKon1749)", px_check(SCB_API + "BE/BE0101/BE0101G/BefUtvKon1749",
             [px("Kon", ["1+2"]), px("ContentsCode", ["000000LV"])], ("Kon", "Tid"))),
         ("SCB", "Uppräkning av påbörjade/färdigställda (SCB:s översiktstabell)", check_uppraekning),
@@ -2273,6 +2299,54 @@ def page_fastighetspriser():
                "för en jämförbar bostad.")
 
 
+# ───────────────────────── Sida: Hushåll ─────────────────────────
+HUSHALL_TAB = "TAB4374"  # Antal personer och hushåll ... efter region, år (BE0101S, bekräftad i Statistikdatabasen)
+HUSHALL_URL = "https://www.statistikdatabasen.scb.se/pxweb/sv/ssd/START__BE__BE0101__BE0101S/HushallT09/"
+
+
+def page_hushall():
+    st.subheader("Hushåll och bostäder", divider=True)
+    try:
+        hh = hyres_serie(HUSHALL_TAB, r"(?i)^antal hushåll").dropna()
+        pph = hyres_serie(HUSHALL_TAB, r"(?i)personer per hushåll").dropna()
+    except (requests.RequestException, ValueError, KeyError) as e:
+        st.error(f"Kunde inte hämta hushållsstatistik från SCB: {e}")
+        st.caption("Kör Datakontroll för mer information.")
+        return
+    line_chart(pd.DataFrame({"Antal hushåll": hh}), "Antal hushåll i Sverige", "SCB", HUSHALL_URL,
+               subtitle=f"Antal, 31 december, riket · senaste utfall: {pretty(hh.index[-1])}", y_range="auto",
+               note="Antal hushåll vid årets slut, registerbaserat (personer folkbokförda i samma lägenhet). Personer som "
+                    "inte är folkbokförda på en fysisk fastighet ingår inte. Från 2025 har SCB infört en liten slumpmässig "
+                    "osäkerhet i uppgifterna av sekretesskäl.")
+    line_chart(pd.DataFrame({"Personer per hushåll": pph}), "Genomsnittligt antal personer per hushåll", "SCB", HUSHALL_URL,
+               key="hushall_storlek", y_range="auto",
+               subtitle=f"Antal personer, riket · senaste utfall: {pretty(pph.index[-1])}")
+
+    # Ökning av antal hushåll mot färdigställda lägenheter (båda per år)
+    reg = px("Region", ["00"], "vs:RegionRiket99")
+    raw = px_fetch(SCB_API + "BO/BO0101/BO0101A/LghReHustypAr",
+                   [reg, px("Hustyp", ["FLERBO", "SMÅHUS"]), px("ContentsCode", ["BO0101A5"])],
+                   names=("Region", "Hustyp", "Tid"))
+    fard = raw.pivot(index="Tid", columns="Hustyp", values="value").sum(axis=1, min_count=1)
+    comp = pd.DataFrame({"Ökning av antal hushåll": hh.diff(), "Färdigställda lägenheter i nybyggda hus": fard}).dropna()
+    line_chart(comp, "Ökning av antal hushåll och färdigställda lägenheter per år", "SCB och egna beräkningar", HUSHALL_URL,
+               key="hushall_jmf", subtitle=f"Antal, per år, riket · senaste utfall: {pretty(comp.index[-1])}",
+               note="Ökningen av antal hushåll är skillnaden mellan två årsskiften. Färdigställda lägenheter avser nybyggda "
+                    "hus under året och är en bruttosiffra: rivningar, ombyggnad och fritidsboende ingår inte i jämförelsen, "
+                    "och hushållsbildningen påverkas också av hur stora hushållen är. Serierna är därför inte direkt "
+                    "jämförbara och visar inte ett bostadsunderskott eller överskott.")
+    st.subheader("Senaste utfall", divider=True)
+    c1, c2, c3 = st.columns(3)
+    if len(hh) > 1:
+        c1.metric(f"Antal hushåll ({pretty(hh.index[-1])})", sv(hh.iloc[-1], 0), f"{sv(hh.iloc[-1] - hh.iloc[-2], 0)} mot föregående år",
+                  delta_color="off")
+    if len(pph) > 1:
+        c2.metric(f"Personer per hushåll ({pretty(pph.index[-1])})", sv(pph.iloc[-1], 2),
+                  f"{sv(pph.iloc[-1] - pph.iloc[-2], 2)} mot föregående år", delta_color="off")
+    if not comp.empty:
+        c3.metric(f"Färdigställda lägenheter ({pretty(comp.index[-1])})", sv(comp.iloc[-1, 1], 0), delta_color="off")
+
+
 # ───────────────────────── Huvudprogram ─────────────────────────
 # Obs: st.tabs kör koden i ALLA flikar vid varje interaktion. Med en radioknapp
 # körs bara vald sida, vilket gör appen betydligt snabbare.
@@ -2286,6 +2360,7 @@ PAGES = {
     "Investeringar": page_invest,
     "Ny- och ombyggnad": page_bygge,
     "Bygglov": page_bygglov,
+    "Hushåll": page_hushall,
     "Eurostat": page_eurostat,
     "Bostadspriser": page_bostadspriser,
     "Fastighetspriser": page_fastighetspriser,
@@ -2313,7 +2388,7 @@ with st.sidebar:
 st.title("Statistik 📊")
 GROUPS = {
     "Översikt": ["Översikt"],
-    "Bostadsbyggande": ["Ny- och ombyggnad", "Bygglov", "Bostadsbestånd", "Hushållens boende", "Investeringar"],
+    "Bostadsbyggande": ["Ny- och ombyggnad", "Bygglov", "Hushåll", "Bostadsbestånd", "Hushållens boende", "Investeringar"],
     "Priser och kostnader": ["Bostadspriser", "Fastighetspriser", "Räntor", "Hyror", "BKI", "BP"],
     "Konjunktur och internationellt": ["KI", "Eurostat"],
     "Verktyg": ["Datum", "Datakontroll"],
