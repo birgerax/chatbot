@@ -703,7 +703,8 @@ def uppraekning_text(rolling, adj, info, typ):
             f"och motsvarar {sv(rolling['Totalt'].iloc[-1], 0)} ej uppräknat mot {sv(adj['Totalt'].iloc[-1], 0)} uppräknat. "
             f"Uppräkningen avser årets rapporterade kvartal sammantaget; det senaste kvartalet ensamt är underskattat "
             f"betydligt mer (SCB: 20–60 % för påbörjade). Tidigare punkter är ej uppräknade. Faktorn är en uppskattning "
-            f"och kan avvika från utfallet. Källa för procenttalet: {info['kalla']}.")
+            f"och kan avvika från utfallet. Källa för procenttalet: {info['kalla']}."
+            + ("" if info.get("automatisk") else " OBS: värdet är inlagt manuellt i koden och kan vara inaktuellt."))
 
 
 def ui(name, default):
@@ -1146,6 +1147,10 @@ def page_bygge():
         line_chart(adj, title_r, "SCB och egna beräkningar", src, estimate_last=f"uppräknat {info[typ]:g} %",
                    subtitle=f"Sista punkten uppräknad med {info[typ]:g} % · senaste utfall: {pretty(adj.index[-1])}",
                    note=uppraekning_text(rolling, adj, info, typ))
+        if not info.get("automatisk"):
+            st.warning("Uppräkningsfaktorn kunde inte läsas från SCB:s sida just nu. Appen använder i stället värden som "
+                       f"lagts in manuellt i koden ({info['kalla']}). Kontrollera mot SCB:s översiktstabell att de fortfarande "
+                       "gäller innan siffran används.")
     else:
         reason = why or "ej uppräknat valt i sidopanelen"
         line_chart(rolling, title_r, "SCB och egna beräkningar", src, subtitle=f"Ej uppräknat · senaste utfall: {pretty(rolling.index[-1])}",
